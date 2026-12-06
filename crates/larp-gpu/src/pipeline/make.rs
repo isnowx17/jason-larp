@@ -480,8 +480,22 @@ pub(crate) fn waiting() -> u64 {
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
-pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    let frame = crate::frame::current();
+/// jason-larp: a quad mask variant ([`Pending::quad_of`]) when it is made, else `None` at once, its making
+/// started for a worker at normal priority; the draw takes the pipeline without the mask meanwhile (a fading
+/// object shows whole for a few frames). A variant is made at a draw's first use of its pipeline with the
+/// mask, with no lead time, and waited for it was compiled on the drawing thread: in one run 17 new ones
+/// cost 0.35 to 2.1 s each. The first ask is noted as [`ready`] notes it, so the next start makes it ahead.
+pub(crate) fn ready_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    note_first_ask(p, crate::frame::current());
+    if p.made.get().is_none() {
+        start(p, REQUESTED);
+        return None;
+    }
+    p.made.get()?.as_ref()
+}
+
+/// The first draw or dispatch that asks for `p`: noted for the next start.
+fn note_first_ask(p: &Arc<Pending>, frame: u64) {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -495,6 +509,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             first_draw(p);
         }
     }
+}
+
+pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    let frame = crate::frame::current();
+    note_first_ask(p, frame);
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
