@@ -212,6 +212,9 @@ function state() {
     gameFound: isGameDir(gameDir),
     console: readConfig().console === 'x' ? 'x' : 's',
     version,
+    release: installedRelease(dir),
+    update: update ? { tag: update.tag } : null,
+    updating,
     fields,
     game: game,
   };
@@ -387,6 +390,7 @@ async function installLarp(into) {
     const dir = path.join(base, 'Larp');
     if (!isLarpDir(dir)) throw new Error('no Larp folder in the package');
     install = null;
+    update = null;
     if (into) return dir;
     writeConfig({ larpDir: dir });
     readVersion(dir);
@@ -399,6 +403,84 @@ async function installLarp(into) {
     sendState();
     if (into) throw e;
     return null;
+  }
+}
+
+// --- updates ----------------------------------------------------------------------------------------------
+// The release a Larp folder holds is the one its BUILD.txt names ("jason-larp v0.1 ..."), as jason-larp's
+// update zip writes it; a folder without one (the community package, a CNF-Larp folder) holds none. When
+// jason-larp's latest release is newer, Play becomes Update: its update zip is unpacked aside and its Larp
+// folder copied over the Larp folder, whatever that one is named.
+
+/** The newer release ({ tag, url, size, name }), if any; the update under way or failed. */
+let update = null;
+let updating = null;
+
+function installedRelease(dir) {
+  try {
+    const m = fs.readFileSync(path.join(dir, 'BUILD.txt'), 'utf8').match(/^\ufeff?jason-larp v(\d+(?:\.\d+)*)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+function newer(a, b) {
+  const x = a.replace(/^v/, '').split('.').map(Number);
+  const y = b.replace(/^v/, '').split('.').map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0);
+    if (d) return d > 0;
+  }
+  return false;
+}
+
+async function checkUpdate() {
+  const dir = findLarpDir();
+  if (!dir || (updating && updating.stage !== 'failed')) return;
+  try {
+    const res = await fetch('https://api.github.com/repos/isnowx17/jason-larp/releases/latest', { headers: GITHUB });
+    if (!res.ok) return;
+    const release = await res.json();
+    const asset = (release.assets || []).find((a) => /windows-nvidia-UPDATE\.zip$/i.test(a.name));
+    const have = installedRelease(dir);
+    update = asset && (!have || newer(release.tag_name, have))
+      ? { tag: release.tag_name, url: asset.browser_download_url, size: asset.size, name: asset.name }
+      : null;
+    sendState();
+  } catch {
+    // Offline: no update is offered, Play stays.
+  }
+}
+
+async function applyUpdate() {
+  const dir = findLarpDir();
+  if (!dir || !update || game.phase !== 'off' || (updating && updating.stage !== 'failed')) return;
+  const temp = path.join(app.getPath('temp'), `jason-larp-update-${Date.now()}`);
+  try {
+    updating = { stage: 'download', percent: 0 };
+    sendState();
+    fs.mkdirSync(temp, { recursive: true });
+    const zip = path.join(temp, update.name);
+    await download(update.url, zip, (f) => {
+      updating = { stage: 'download', percent: Math.floor(f * 100) };
+      sendState();
+    });
+    updating = { stage: 'extract' };
+    sendState();
+    await unzip(zip, path.join(temp, 'unpacked'));
+    const from = path.join(temp, 'unpacked', 'Larp');
+    if (!fs.existsSync(path.join(from, 'bin', 'larp.exe'))) throw new Error('no Larp\\bin\\larp.exe in the update');
+    fs.cpSync(from, dir, { recursive: true, force: true });
+    update = null;
+    updating = null;
+    readVersion(dir);
+  } catch (e) {
+    updating = { stage: 'failed', error: String((e && e.message) || e) };
+    update = null;
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+    sendState();
   }
 }
 
@@ -483,6 +565,10 @@ ipcMain.handle('choose-game', async () => {
   await chooseGameDir();
   return state();
 });
+ipcMain.handle('update', () => {
+  applyUpdate();
+  return state();
+});
 ipcMain.handle('install', () => {
   installLarp();
   return state();
@@ -509,6 +595,19 @@ ipcMain.handle('window', (_e, action) => {
 });
 
 app.whenReady().then(() => {
+  // `--update=<Larp folder>`: update that folder if jason-larp has a newer release, without a window.
+  const only = process.argv.find((a) => a.startsWith('--update='));
+  if (only) {
+    writeConfig({ larpDir: only.slice('--update='.length) });
+    checkUpdate()
+      .then(() => {
+        console.log(update ? `update to ${update.tag}` : 'up to date');
+        return update ? applyUpdate() : null;
+      })
+      .then(() => console.log(updating ? `failed: ${updating.error}` : `release ${installedRelease(findLarpDir())}`))
+      .finally(() => app.quit());
+    return;
+  }
   // `--install-to=<folder>`: Download Jason Larp into that folder without a window, then quit.
   const into = process.argv.find((a) => a.startsWith('--install-to='));
   if (into) {
@@ -523,6 +622,8 @@ app.whenReady().then(() => {
   createWindow();
   setInterval(watch, 2000);
   watch();
+  checkUpdate();
+  setInterval(checkUpdate, 30 * 60 * 1000);
 });
 
 app.on('window-all-closed', () => app.quit());

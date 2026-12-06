@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('launcher', {
   chooseLarp: () => ipcRenderer.invoke('choose-larp'),
   chooseGame: () => ipcRenderer.invoke('choose-game'),
   install: () => ipcRenderer.invoke('install'),
+  update: () => ipcRenderer.invoke('update'),
   chooseInstall: () => ipcRenderer.invoke('choose-install'),
   open: (what) => ipcRenderer.invoke('open', what),
   window: (action) => ipcRenderer.invoke('window', action),

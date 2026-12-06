@@ -131,7 +131,7 @@ function render(s) {
   if (s.game.phase === 'off' && !s.gameFound) text = 'Game folder missing';
   $('#status').className = `status ${s.game.phase === 'off' && !s.gameFound ? 'warn' : phase.cls}`;
   $('#status-text').textContent = text;
-  $('#version').textContent = s.version ? `v${s.version}` : '';
+  $('#version').textContent = s.release ? `v${s.release}` : s.version ? `v${s.version}` : '';
 
   const locked = s.game.phase !== 'off';
   for (const b of document.querySelectorAll('[data-console]')) {
@@ -153,11 +153,37 @@ function render(s) {
     s.game.phase === 'off' ? 'Play' : s.game.phase === 'closing' ? 'Force close' : 'Close';
   play.disabled = s.game.phase === 'off' && !s.gameFound;
   play.dataset.phase = s.game.phase;
+
+  // An update: offered, under way, or failed (Play stays then).
+  if (s.game.phase !== 'off') return;
+  const up = s.updating;
+  if (up && up.stage !== 'failed') {
+    const text = up.stage === 'download' && Number.isFinite(up.percent) ? `Updating ${up.percent}%` : 'Updating';
+    $('#status').className = 'status busy';
+    $('#status-text').textContent = text;
+    $('#play-text').textContent = text;
+    play.disabled = true;
+    play.dataset.phase = 'updating';
+  } else if (s.update) {
+    $('#status').className = 'status busy';
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = s.update.tag;
+    $('#status-text').replaceChildren(tag, document.createTextNode(' available'));
+    $('#play-text').textContent = 'Update';
+    play.disabled = false;
+    play.dataset.phase = 'update';
+  } else if (up && up.stage === 'failed') {
+    $('#status').className = 'status warn';
+    $('#status').title = up.error || '';
+    $('#status-text').textContent = 'Update failed';
+  }
 }
 
 $('#play').addEventListener('click', async () => {
   const phase = $('#play').dataset.phase;
   if (phase === 'install') return render(await api.install());
+  if (phase === 'update') return render(await api.update());
   render(phase === 'off' ? await api.play() : await api.stop());
 });
 $('#choose-install').addEventListener('click', async () => render(await api.chooseInstall()));

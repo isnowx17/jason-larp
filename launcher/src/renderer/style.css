@@ -103,6 +103,7 @@ button:disabled { cursor: default; }
   text-transform: uppercase;
 }
 .status > * { transform: skewX(calc(var(--skew) * -1)); }
+.status .tag { text-transform: none; }
 .dot {
   width: 10px; height: 10px;
   border-radius: 50%;
