@@ -1,4 +1,4 @@
-# isnowx-larp
+# jason-larp
 
 A fork of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp), the community fork of larp, which
 is based on [VIctory](https://github.com/Marvisak/VIctory): a compatibility layer that runs an Xbox Series
