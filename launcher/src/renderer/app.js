@@ -84,10 +84,46 @@ function renderFields(s, locked) {
   }
 }
 
+function renderInstall(s) {
+  const inst = s.install;
+  const busy = Boolean(inst) && inst.stage !== 'failed';
+  let text = 'Not installed';
+  let cls = 'warn';
+  let button = 'Download Jason Larp';
+  if (inst && inst.stage === 'download') {
+    text = Number.isFinite(inst.percent) ? `Downloading ${inst.percent}%` : 'Downloading';
+    button = text;
+    cls = 'busy';
+  } else if (inst && inst.stage === 'extract') {
+    text = button = 'Installing';
+    cls = 'busy';
+  } else if (inst && inst.stage === 'failed') {
+    text = 'Download failed';
+    button = 'Retry download';
+  }
+  $('#status').className = `status ${cls}`;
+  $('#status').title = inst && inst.error ? inst.error : '';
+  $('#status-text').textContent = text;
+  $('#version').textContent = '';
+  $('#install-dir').textContent = s.installBase || '';
+  $('#install-dir').title = s.installBase || '';
+  $('#choose-install').disabled = busy;
+  $('#choose-larp').disabled = busy;
+  const play = $('#play');
+  play.classList.add('long');
+  play.classList.remove('stop', 'force');
+  $('#play-text').textContent = button;
+  play.disabled = busy;
+  play.dataset.phase = 'install';
+}
+
 function render(s) {
-  $('#main').hidden = !s.found;
-  $('#missing').hidden = s.found;
-  if (!s.found) return;
+  $('#settings-panel').hidden = !s.found;
+  $('#install-panel').hidden = s.found;
+  for (const b of document.querySelectorAll('[data-open="folder"], [data-open="log"]')) b.hidden = !s.found;
+  if (!s.found) return renderInstall(s);
+  $('#play').classList.remove('long');
+  $('#status').title = '';
 
   const phase = PHASE[s.game.phase] ?? PHASE.off;
   let text = phase.text;
@@ -121,8 +157,10 @@ function render(s) {
 
 $('#play').addEventListener('click', async () => {
   const phase = $('#play').dataset.phase;
+  if (phase === 'install') return render(await api.install());
   render(phase === 'off' ? await api.play() : await api.stop());
 });
+$('#choose-install').addEventListener('click', async () => render(await api.chooseInstall()));
 for (const b of document.querySelectorAll('[data-console]')) {
   b.addEventListener('click', async () => render(await api.setConsole(b.dataset.console)));
 }

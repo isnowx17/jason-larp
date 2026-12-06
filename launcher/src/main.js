@@ -38,9 +38,15 @@ function isLarpDir(dir) {
     && fs.existsSync(path.join(dir, 'options.ini'));
 }
 
+/** Where "Download Jason Larp" puts the package (a Larp folder inside it). */
+function installBase() {
+  return readConfig().installBase || path.join(process.env.LOCALAPPDATA || app.getPath('home'), 'JasonLarp');
+}
+
 function findLarpDir() {
   const candidates = [
     readConfig().larpDir,
+    path.join(installBase(), 'Larp'),
     process.env.PORTABLE_EXECUTABLE_DIR,
     path.dirname(process.execPath),
     process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'CNF-Larp'),
@@ -122,6 +128,38 @@ function iniSet(file, key, value, section) {
   writeText(file, text);
 }
 
+// --- the game's folder: options.ini's game_dir (an AmericasLauncher folder) or game-dir.txt (the community
+// package's, written by configure.ps1) ---------------------------------------------------------------------
+
+function readGameDir(dir) {
+  const at = iniGet(path.join(dir, 'options.ini'), 'game_dir');
+  if (at) return at.value;
+  try {
+    return fs.readFileSync(path.join(dir, 'game-dir.txt'), 'utf8').replace(/^\ufeff/, '').split(/\r?\n/)[0].trim();
+  } catch {
+    return '';
+  }
+}
+
+function writeGameDir(dir, gameDir) {
+  const options = path.join(dir, 'options.ini');
+  if (iniGet(options, 'game_dir')) iniSet(options, 'game_dir', gameDir);
+  else fs.writeFileSync(path.join(dir, 'game-dir.txt'), `${gameDir}\r\n`, 'utf8');
+}
+
+const isGameDir = (gameDir) => Boolean(gameDir) && fs.existsSync(path.join(gameDir, 'game_scarlett_master.exe'));
+
+async function chooseGameDir() {
+  const dir = findLarpDir();
+  if (!dir) return;
+  const pick = await dialog.showOpenDialog(win, {
+    title: 'Game folder (game_scarlett_master.exe)',
+    properties: ['openDirectory'],
+  });
+  const gameDir = pick.canceled ? null : pick.filePaths[0];
+  if (isGameDir(gameDir)) writeGameDir(dir, gameDir);
+}
+
 // --- what the window shows -------------------------------------------------------------------------------
 
 /** options.ini's keys the launcher sets, and the values its comments name. */
@@ -151,7 +189,7 @@ function readVersion(dir) {
 
 function state() {
   const dir = findLarpDir();
-  if (!dir) return { found: false };
+  if (!dir) return { found: false, installBase: installBase(), install };
   const options = path.join(dir, 'options.ini');
   const settings = settingsFile(dir);
   const fields = [];
@@ -166,12 +204,12 @@ function state() {
       if (values) fields.push({ file: 'settings', key, value: at.value, values });
     }
   }
-  const gameDir = iniGet(options, 'game_dir');
+  const gameDir = readGameDir(dir);
   return {
     found: true,
     dir,
-    gameDir: gameDir ? gameDir.value : '',
-    gameFound: Boolean(gameDir && fs.existsSync(path.join(gameDir.value, 'game_scarlett_master.exe'))),
+    gameDir,
+    gameFound: isGameDir(gameDir),
     console: readConfig().console === 'x' ? 'x' : 's',
     version,
     fields,
@@ -267,6 +305,103 @@ function stop() {
   execFile('powershell.exe', ['-NoProfile', '-Command', close], { windowsHide: true }, () => {});
 }
 
+// --- Download Jason Larp ----------------------------------------------------------------------------------
+// The community package (gamingwithhomie/larp's latest Windows NVIDIA FULL zip: larp.exe, the scripts, DLSS,
+// FSR and D3D12's libraries) with jason-larp's latest UPDATE zip over it (its larp.exe and shader
+// replacements), both from GitHub, unpacked into the install folder; then the game's folder is asked for.
+
+/** The install under way: stage (download, extract, failed) and the share done. */
+let install = null;
+
+function setInstall(stage, share) {
+  install = { stage, percent: share === undefined ? null : Math.floor(share * 100) };
+  sendState();
+}
+
+const GITHUB = { 'User-Agent': 'jason-larp-launcher', Accept: 'application/vnd.github+json' };
+
+async function latestAsset(repo, pattern) {
+  const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: GITHUB });
+  if (!res.ok) throw new Error(`${repo}: ${res.status}`);
+  const release = await res.json();
+  const asset = (release.assets || []).find((a) => pattern.test(a.name));
+  if (!asset) throw new Error(`${repo} ${release.tag_name}: no ${pattern}`);
+  return { url: asset.browser_download_url, size: asset.size, name: asset.name };
+}
+
+async function download(url, file, onShare) {
+  const res = await fetch(url, { headers: { 'User-Agent': GITHUB['User-Agent'] }, redirect: 'follow' });
+  if (!res.ok || !res.body) throw new Error(`${url}: ${res.status}`);
+  const total = Number(res.headers.get('content-length')) || 0;
+  const out = fs.createWriteStream(file);
+  let got = 0;
+  let shown = -1;
+  for await (const chunk of res.body) {
+    got += chunk.length;
+    if (!out.write(chunk)) await new Promise((r) => out.once('drain', r));
+    const share = total ? got / total : 0;
+    if (Math.floor(share * 100) !== shown) {
+      shown = Math.floor(share * 100);
+      onShare(share);
+    }
+  }
+  await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())));
+}
+
+/** Unpacks a zip with Windows' tar (bsdtar reads zip), or Expand-Archive where there is none. */
+function unzip(zip, dest) {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(dest, { recursive: true });
+    const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    execFile(tar, ['-xf', zip, '-C', dest], { windowsHide: true, maxBuffer: 64 << 20 }, (err) => {
+      if (!err) return resolve();
+      const q = (s) => `'${s.replace(/'/g, "''")}'`;
+      const expand = `Expand-Archive -LiteralPath ${q(zip)} -DestinationPath ${q(dest)} -Force`;
+      execFile('powershell.exe', ['-NoProfile', '-Command', expand], { windowsHide: true }, (err2) =>
+        err2 ? reject(err2) : resolve());
+    });
+  });
+}
+
+async function installLarp(into) {
+  if (install && install.stage !== 'failed') return;
+  const base = into || installBase();
+  const downloads = path.join(base, 'downloads');
+  try {
+    setInstall('download', 0);
+    fs.mkdirSync(downloads, { recursive: true });
+    const [larp, jason] = await Promise.all([
+      latestAsset('gamingwithhomie/larp', /windows-nvidia-FULL\.zip$/i),
+      latestAsset('isnowx17/jason-larp', /windows-nvidia-UPDATE\.zip$/i),
+    ]);
+    const total = larp.size + jason.size || 1;
+    const larpZip = path.join(downloads, larp.name);
+    const jasonZip = path.join(downloads, jason.name);
+    await download(larp.url, larpZip, (f) => setInstall('download', (f * larp.size) / total));
+    await download(jason.url, jasonZip, (f) => setInstall('download', (larp.size + f * jason.size) / total));
+    setInstall('extract');
+    await unzip(larpZip, base);
+    await unzip(jasonZip, base);
+    fs.rmSync(downloads, { recursive: true, force: true });
+    fs.rmSync(path.join(base, 'INSTALL-UPDATE.txt'), { force: true });
+    const dir = path.join(base, 'Larp');
+    if (!isLarpDir(dir)) throw new Error('no Larp folder in the package');
+    install = null;
+    if (into) return dir;
+    writeConfig({ larpDir: dir });
+    readVersion(dir);
+    sendState();
+    await chooseGameDir();
+    sendState();
+    return dir;
+  } catch (e) {
+    install = { stage: 'failed', error: String((e && e.message) || e) };
+    sendState();
+    if (into) throw e;
+    return null;
+  }
+}
+
 // --- the window ------------------------------------------------------------------------------------------
 
 let win = null;
@@ -345,13 +480,16 @@ ipcMain.handle('choose-larp', async () => {
   return state();
 });
 ipcMain.handle('choose-game', async () => {
-  const dir = findLarpDir();
-  if (!dir) return state();
-  const pick = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
-  const gameDir = pick.canceled ? null : pick.filePaths[0];
-  if (gameDir && fs.existsSync(path.join(gameDir, 'game_scarlett_master.exe'))) {
-    iniSet(path.join(dir, 'options.ini'), 'game_dir', gameDir);
-  }
+  await chooseGameDir();
+  return state();
+});
+ipcMain.handle('install', () => {
+  installLarp();
+  return state();
+});
+ipcMain.handle('choose-install', async () => {
+  const pick = await dialog.showOpenDialog(win, { properties: ['openDirectory', 'createDirectory'] });
+  if (!pick.canceled) writeConfig({ installBase: pick.filePaths[0] });
   return state();
 });
 ipcMain.handle('open', (_e, what) => {
@@ -371,6 +509,15 @@ ipcMain.handle('window', (_e, action) => {
 });
 
 app.whenReady().then(() => {
+  // `--install-to=<folder>`: Download Jason Larp into that folder without a window, then quit.
+  const into = process.argv.find((a) => a.startsWith('--install-to='));
+  if (into) {
+    installLarp(into.slice('--install-to='.length))
+      .then((dir) => console.log(`installed: ${dir}`))
+      .catch((e) => console.log(`failed: ${e.message || e}`))
+      .finally(() => app.quit());
+    return;
+  }
   const dir = findLarpDir();
   if (dir) readVersion(dir);
   createWindow();

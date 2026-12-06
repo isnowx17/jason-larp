@@ -31,7 +31,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "JasonLarpLauncher-${version}-setup.exe"
     },
     "portable": {
       "artifactName": "JasonLarpLauncher-${version}-portable.exe"

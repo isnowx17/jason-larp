@@ -15,7 +15,7 @@
     <button class="tb close" data-window="close" aria-label="Close"><span>&#10005;</span></button>
   </header>
 
-  <main id="main" hidden>
+  <main id="main">
     <section class="hero">
       <img class="logo" src="../../assets/logo.png" alt="Jason Larp">
       <div class="meta">
@@ -24,7 +24,7 @@
       </div>
     </section>
 
-    <section class="panel">
+    <section class="panel" id="settings-panel">
       <div class="bar"></div>
       <h2>Settings</h2>
       <div class="rows">
@@ -46,6 +46,27 @@
       </div>
     </section>
 
+    <section class="panel" id="install-panel" hidden>
+      <div class="bar"></div>
+      <h2>Install</h2>
+      <div class="rows">
+        <div class="row">
+          <label>Install folder</label>
+          <div class="path-row">
+            <span class="path" id="install-dir"></span>
+            <button class="chip small" id="choose-install"><span>Change</span></button>
+          </div>
+        </div>
+        <div class="row">
+          <label>Existing Larp</label>
+          <div class="path-row">
+            <span class="path"></span>
+            <button class="chip small" id="choose-larp"><span>Choose</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <footer class="actions">
       <button class="play" id="play"><span id="play-text">Play</span></button>
       <div class="links">
@@ -54,12 +75,6 @@
         <button class="chip" data-open="releases"><span>Releases</span></button>
       </div>
     </footer>
-  </main>
-
-  <main id="missing" class="missing" hidden>
-    <img class="logo" src="../../assets/logo.png" alt="Jason Larp">
-    <div class="status warn"><i class="dot"></i><span>Larp folder not found</span></div>
-    <button class="play" id="choose-larp"><span>Choose folder</span></button>
   </main>
 
   <script src="app.js"></script>

@@ -71,7 +71,7 @@ button:disabled { cursor: default; }
   gap: 18px 34px;
   padding: 52px 40px 30px 46px;
 }
-#main[hidden], #missing[hidden] { display: none; }
+[hidden] { display: none !important; }
 
 .hero {
   display: flex;
@@ -254,19 +254,8 @@ option { background: #1c1430; }
   box-shadow: 7px 7px 0 var(--ink), 0 0 34px rgba(255, 54, 196, 0.5);
 }
 .play:active:not(:disabled) { transform: skewX(var(--skew)) translate(3px, 3px); box-shadow: 4px 4px 0 var(--ink); }
+.play.long { font-size: 27px; padding: 20px 40px 22px; min-width: 440px; }
 .play.stop { background: linear-gradient(90deg, #3a2a5c, #5b2d6e); }
 .play.force { background: linear-gradient(90deg, #ff4d6d, #c81d5a); }
 .play:disabled { filter: grayscale(0.5) brightness(0.8); }
 .links { display: flex; gap: 14px; }
-
-/* no Larp folder */
-.missing {
-  position: relative;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 30px;
-}
-.missing .logo { max-width: 520px; }
