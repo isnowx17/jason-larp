@@ -2051,9 +2051,20 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, Option<*mut u8>)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        let (buffer, heap, direct) = if crate::heapfeed::direct_want() {
+            if let Some((b, h, ptr)) = host.gpu_upload_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD) {
+                (b, h, Some(ptr))
+            } else {
+                let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (b, h, None)
+            }
+        } else {
+            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (b, h, None)
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2062,7 +2073,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, direct))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -4622,9 +4633,9 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+    let fed_made = Shadow::fed_copy(from, to - from).map(|(s, direct)| (Arc::new(s), direct));
+    if let Some((fed, direct)) = &fed_made
+        && crate::heapfeed::fill(fed, *direct)
     {
         return Some(fed.clone());
     }
@@ -4634,7 +4645,7 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     }
     // What was made and not filled goes with the lock let go.
     drop(making);
-    drop(fed);
+    drop(fed_made);
     filled
 }
 

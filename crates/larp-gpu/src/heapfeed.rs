@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -529,6 +529,90 @@ fn no_upload_memory() {
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
 }
 
+/// Mapped CPU pointer into the `GPU_UPLOAD` fed graphics heap buffer when
+/// direct CPU writes (`LARP_HEAP_DIRECT`) are active; null otherwise.
+static DIRECT_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Lock-free fast-path mirror of `Feed::cards_own` for direct CPU writes:
+/// `CARDS_SEQ` is odd while updating, even when stable; `[CARDS_MIN, CARDS_MAX)`
+/// bounds all `cards_own` ranges.
+static CARDS_OWN_READ: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static CARDS_SEQ: AtomicU64 = AtomicU64::new(0);
+static CARDS_MIN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static CARDS_MAX: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sfence() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 (`sfence`) is baseline on x86_64 and orders WC stores before
+    // any subsequent release store or command submission.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
+}
+
+/// Whether direct `GPU_UPLOAD` writes for the fed graphics heap are enabled.
+/// Default ON unless `LARP_HEAP_DIRECT=0` / `off`, or diagnostics `LARP_HEAP_CHECK=1`.
+pub(crate) fn direct_want() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_DIRECT").map_or(true, |v| {
+            let t = v.trim();
+            t != "0" && !t.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
+/// Copies `[from, to)` directly from title memory into the `GPU_UPLOAD` card
+/// buffer (`dst_base` maps `start`), skipping `cards_own` ranges without taking
+/// the feed's lock.
+fn write_direct(dst_base: *mut u8, start: usize, from: usize, to: usize, event: Event) {
+    let seq1 = CARDS_SEQ.load(Ordering::Acquire);
+    if seq1 & 1 == 0 {
+        let cmin = CARDS_MIN.load(Ordering::Relaxed);
+        let cmax = CARDS_MAX.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let seq2 = CARDS_SEQ.load(Ordering::Relaxed);
+        if seq1 == seq2 && (cmin >= cmax || to <= cmin || from >= cmax) {
+            // SAFETY: `[from, to)` lies within `[start, end)` which `dst_base` maps.
+            unsafe { take(from, dst_base.add(from - start), to - from) };
+            sfence();
+            count(2 * event as usize, 1);
+            count(2 * event as usize + 1, (to - from) as u64);
+            return;
+        }
+    }
+    let own = CARDS_OWN_READ.read().unwrap_or_else(|e| e.into_inner());
+    if !own.iter().any(|&(a, z)| a < to && z > from) {
+        // SAFETY: `[from, to)` lies within `[start, end)` which `dst_base` maps.
+        unsafe { take(from, dst_base.add(from - start), to - from) };
+        sfence();
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (to - from) as u64);
+        return;
+    }
+    let pieces = outside(from, to, &own);
+    let mut kept = 0usize;
+    for (a, z) in pieces {
+        // SAFETY: `[a, z)` is a subrange of `[from, to)` inside `[start, end)`.
+        unsafe { take(a, dst_base.add(a - start), z - a) };
+        kept += z - a;
+        count(2 * event as usize, 1);
+        count(2 * event as usize + 1, (z - a) as u64);
+    }
+    if kept > 0 {
+        sfence();
+    }
+    if kept < to - from {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from - kept) as u64);
+    }
+}
+
 /// The fed heap `shadow` (`Shadow::fed`) is made: it is registered, and its
 /// whole range goes up from title memory, under the feed's lock (an
 /// announcement is then either before it, and inside it, or after it, and
@@ -537,9 +621,35 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, direct: Option<*mut u8>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    if let Some(dst) = direct {
+        let mut feed = feed();
+        if feed.heap.is_some() {
+            return false;
+        }
+        const CHUNK: usize = 64 << 10;
+        let mut at = start;
+        while at < end {
+            let n = (end - at).min(CHUNK);
+            // SAFETY: `dst` maps `[start, end)`.
+            unsafe { take(at, dst.add(at - start), n) };
+            at += n;
+        }
+        sfence();
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let _ = FED.set(shadow.clone());
+        DIRECT_PTR.store(dst, Ordering::Release);
+        RANGE[0].store(start as u64, Ordering::Release);
+        RANGE[1].store(end as u64, Ordering::Release);
+        drop(feed);
+        tracing::info!(
+            "the title's graphics heap {start:#x}+{len:#x}: one GPU_UPLOAD buffer in the card's memory, written directly \
+             by the CPU at the title's announcements (LARP_HEAP_DIRECT); nothing queued on the copy queue"
+        );
+        return true;
+    }
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -665,6 +775,16 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    if stop != 0 {
+        let dst = DIRECT_PTR.load(Ordering::Acquire);
+        if !dst.is_null() {
+            let (from, to) = (address.max(start), end.min(stop));
+            if from < to {
+                write_direct(dst, start, from, to, event);
+            }
+            return;
+        }
+    }
     if stop != 0 && len <= SMALL && boxes_on() {
         boxed(address, len, event);
         return;
@@ -760,6 +880,19 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    let (min, max) = match (joined.first(), joined.last()) {
+        (Some(&(a, _)), Some(&(_, b))) => (a, b),
+        _ => (usize::MAX, 0),
+    };
+    {
+        let mut w = CARDS_OWN_READ.write().unwrap_or_else(|e| e.into_inner());
+        CARDS_SEQ.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        CARDS_MIN.store(min, Ordering::Relaxed);
+        CARDS_MAX.store(max, Ordering::Relaxed);
+        *w = joined.clone();
+        CARDS_SEQ.fetch_add(1, Ordering::Release);
     }
     feed().cards_own = joined;
 }
