@@ -4991,6 +4991,7 @@ impl State {
             return None;
         };
         let host = heap.host()?;
+        let mut tlap = TableLap::start();
         let heap_key = std::ptr::from_ref(heap) as usize;
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
@@ -5016,6 +5017,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        tlap.at(TABLE_SEEN);
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5076,10 +5078,12 @@ impl State {
                 &selected[..]
             };
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            tlap.at(TABLE_PICK);
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+            tlap.at(TABLE_STAND);
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
@@ -5169,6 +5173,7 @@ impl State {
             }
         }
         // A stage that reads no view table here still reads its view.
+        tlap.at(TABLE_VIEWS);
         let lone = starts.is_empty();
         if lone {
             words.push(host.title_null());
@@ -5240,6 +5245,7 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
+        tlap.at(TABLE_PUT);
         Some(host.gpu_handle(view))
     }
 
@@ -7458,6 +7464,16 @@ pub(crate) fn report_bind_profile(secs: f64) {
     }
     let ms_s = |ns: u64| ns as f64 / 1e6 / secs;
     let total: u64 = v[..6].iter().sum();
+    let tv: Vec<u64> = (0..6).map(|i| TABLE_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
+    tracing::info!(
+        "draw bind tables: {:.0} tables/s; setup {:.1}, picks {:.1}, stand {:.1}, views and words {:.1}, put {:.1} (ms/s)",
+        tv[5] as f64 / secs,
+        ms_s(tv[TABLE_SEEN]),
+        ms_s(tv[TABLE_PICK]),
+        ms_s(tv[TABLE_STAND]),
+        ms_s(tv[TABLE_VIEWS]),
+        ms_s(tv[TABLE_PUT])
+    );
     tracing::info!(
         "draw bind: {:.0} binds/s, {:.2} us each, {:.1} ms/s on all threads: tables {:.1}, title memory {:.1}, user data {:.1}, root views {:.1}, root uavs {:.1}, the rest {:.1} (ms/s)",
         binds as f64 / secs,
@@ -7470,4 +7486,31 @@ pub(crate) fn report_bind_profile(secs: f64) {
         ms_s(v[BIND_UAVS]),
         ms_s(v[BIND_OTHER])
     );
+}
+
+const TABLE_SEEN: usize = 0;
+const TABLE_PICK: usize = 1;
+const TABLE_STAND: usize = 2;
+const TABLE_VIEWS: usize = 3;
+const TABLE_PUT: usize = 4;
+/// Nanoseconds per part of `stage_lists` (`LARP_BIND_PROFILE=1`), then the tables stood.
+static TABLE_NS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+struct TableLap(Option<std::time::Instant>);
+
+impl TableLap {
+    fn start() -> Self {
+        Self(bind_profile().then(std::time::Instant::now))
+    }
+
+    fn at(&mut self, part: usize) {
+        if let Some(last) = self.0 {
+            let now = std::time::Instant::now();
+            TABLE_NS[part].fetch_add((now - last).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            if part == TABLE_STAND {
+                TABLE_NS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.0 = Some(now);
+        }
+    }
 }
