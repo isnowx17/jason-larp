@@ -117,7 +117,23 @@ function renderInstall(s) {
   play.dataset.phase = 'install';
 }
 
+function renderSelfUpdate(s) {
+  const up = s.selfUpdate;
+  const text = up.stage === 'download' && Number.isFinite(up.percent)
+    ? `Updating launcher ${up.percent}%`
+    : 'Restarting';
+  $('#status').className = 'status busy';
+  $('#status-text').textContent = text;
+  const play = $('#play');
+  play.classList.add('long');
+  $('#play-text').textContent = text;
+  play.disabled = true;
+  play.dataset.phase = 'self-update';
+}
+
 function render(s) {
+  $('#version').title = s.launcher ? `Launcher v${s.launcher}` : '';
+  if (s.selfUpdate) return renderSelfUpdate(s);
   $('#settings-panel').hidden = !s.found;
   $('#install-panel').hidden = s.found;
   for (const b of document.querySelectorAll('[data-open="folder"], [data-open="log"]')) b.hidden = !s.found;

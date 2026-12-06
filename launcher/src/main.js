@@ -189,7 +189,7 @@ function readVersion(dir) {
 
 function state() {
   const dir = findLarpDir();
-  if (!dir) return { found: false, installBase: installBase(), install };
+  if (!dir) return { found: false, installBase: installBase(), install, selfUpdate, launcher: app.getVersion() };
   const options = path.join(dir, 'options.ini');
   const settings = settingsFile(dir);
   const fields = [];
@@ -215,6 +215,8 @@ function state() {
     release: installedRelease(dir),
     update: update ? { tag: update.tag } : null,
     updating,
+    selfUpdate,
+    launcher: app.getVersion(),
     fields,
     game: game,
   };
@@ -435,21 +437,92 @@ function newer(a, b) {
   return false;
 }
 
-async function checkUpdate() {
-  const dir = findLarpDir();
-  if (!dir || (updating && updating.stage !== 'failed')) return;
+/** jason-larp's latest release from GitHub, or null (offline, or GitHub refused). */
+async function latestRelease() {
   try {
     const res = await fetch('https://api.github.com/repos/isnowx17/jason-larp/releases/latest', { headers: GITHUB });
-    if (!res.ok) return;
-    const release = await res.json();
-    const asset = (release.assets || []).find((a) => /windows-nvidia-UPDATE\.zip$/i.test(a.name));
-    const have = installedRelease(dir);
-    update = asset && (!have || newer(release.tag_name, have))
-      ? { tag: release.tag_name, url: asset.browser_download_url, size: asset.size, name: asset.name }
-      : null;
-    sendState();
+    return res.ok ? await res.json() : null;
   } catch {
-    // Offline: no update is offered, Play stays.
+    return null;
+  }
+}
+
+/** Whether the next check is the first since the launcher started (the only one that updates the launcher). */
+let starting = true;
+
+async function checkUpdate() {
+  const first = starting;
+  starting = false;
+  const release = await latestRelease();
+  if (!release) return; // Offline: nothing is offered, Play stays.
+  if (first && (await updateLauncher(release))) return;
+  const dir = findLarpDir();
+  if (!dir || (updating && updating.stage !== 'failed')) return;
+  const asset = (release.assets || []).find((a) => /windows-nvidia-UPDATE\.zip$/i.test(a.name));
+  const have = installedRelease(dir);
+  update = asset && (!have || newer(release.tag_name, have))
+    ? { tag: release.tag_name, url: asset.browser_download_url, size: asset.size, name: asset.name }
+    : null;
+  sendState();
+}
+
+// --- the launcher's own updates ---------------------------------------------------------------------------
+// At start, when jason-larp's latest release carries a newer launcher (its version in the setup's name,
+// JasonLarpLauncher-<version>-setup.exe): the portable exe downloads the new portable exe beside itself and
+// quits, and a hidden PowerShell waits for it to end, puts the new file in its place (same path, so
+// shortcuts stay) and starts it; an installed launcher runs the new setup silently, which starts it again.
+
+/** The launcher's update under way: download (with the share done) or restart. */
+let selfUpdate = null;
+
+function launcherAssets(release) {
+  const assets = release.assets || [];
+  const setup = assets.find((a) => /^JasonLarpLauncher-\d+(?:\.\d+)+-setup\.exe$/i.test(a.name));
+  const portable = assets.find((a) => /^JasonLarpLauncher-\d+(?:\.\d+)+-portable\.exe$/i.test(a.name));
+  const version = setup && setup.name.match(/^JasonLarpLauncher-(\d+(?:\.\d+)+)-setup\.exe$/i)[1];
+  return version ? { version, setup, portable } : null;
+}
+
+async function updateLauncher(release) {
+  if (!app.isPackaged || game.phase !== 'off') return false;
+  const found = launcherAssets(release);
+  if (!found || !newer(found.version, app.getVersion())) return false;
+  const portableFile = process.env.PORTABLE_EXECUTABLE_FILE;
+  const asset = portableFile ? found.portable : found.setup;
+  if (!asset) return false;
+  const target = portableFile ? `${portableFile}.new` : path.join(app.getPath('temp'), asset.name);
+  try {
+    selfUpdate = { stage: 'download', percent: 0 };
+    sendState();
+    await download(asset.browser_download_url, target, (f) => {
+      selfUpdate = { stage: 'download', percent: Math.floor(f * 100) };
+      sendState();
+    });
+    selfUpdate = { stage: 'restart' };
+    sendState();
+    if (portableFile) {
+      const q = (v) => `'${v.replace(/'/g, "''")}'`;
+      const swap = [
+        `Wait-Process -Id ${process.ppid} -Timeout 120 -ErrorAction SilentlyContinue`,
+        'Start-Sleep -Milliseconds 500',
+        `Move-Item -LiteralPath ${q(target)} -Destination ${q(portableFile)} -Force`,
+        `Start-Process -FilePath ${q(portableFile)}`,
+      ].join('; ');
+      spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', swap], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      }).unref();
+    } else {
+      spawn(target, ['/S', '--force-run'], { detached: true, stdio: 'ignore' }).unref();
+    }
+    setTimeout(() => app.quit(), 300);
+    return true;
+  } catch {
+    selfUpdate = null;
+    fs.rmSync(target, { force: true });
+    sendState();
+    return false;
   }
 }
 
