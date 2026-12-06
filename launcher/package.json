@@ -1,7 +1,7 @@
 {
   "name": "jason-larp-launcher",
   "productName": "Jason Larp Launcher",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Launcher for jason-larp",
   "main": "src/main.js",
   "private": true,
