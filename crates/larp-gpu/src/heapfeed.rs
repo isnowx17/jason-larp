@@ -215,6 +215,8 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// [`unbox`]'s order of the boxed announcements (kept for its room).
+    order: Vec<(u64, u32, u32)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -235,6 +237,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    order: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -264,7 +267,9 @@ pub(crate) fn check_on() -> bool {
 }
 
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
-    FEED.lock().unwrap_or_else(|e| e.into_inner())
+    let mut feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    unbox(&mut feed);
+    feed
 }
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -336,6 +341,25 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        self.queue_from(start, from, to, None, made)
+    }
+
+    /// [`Feed::queue`], the bytes taken from `taken` (the bytes of `from`
+    /// on, taken from title memory at the announcement: [`Waiting`]) where
+    /// given, else from title memory now.
+    fn queue_from(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        taken: Option<*const u8>,
+        made: &mut Option<Made>,
+    ) -> Result<(), Want> {
+        let fill = |dst: *mut u8| match taken {
+            // SAFETY: `taken` holds `to - from` bytes, apart from `dst`.
+            Some(src) => unsafe { std::ptr::copy_nonoverlapping(src, dst, to - from) },
+            None => take(from, dst, to - from),
+        };
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -343,7 +367,7 @@ impl Feed {
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
-            take(from, beside.as_mut_ptr(), to - from);
+            fill(beside.as_mut_ptr());
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
@@ -351,11 +375,151 @@ impl Feed {
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
-        take(from, data, to - from);
+        fill(data);
         self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
+}
+
+/// Small announcements ([`written`], at most [`SMALL`] bytes) wait here
+/// instead of each taking the feed's lock: the title's jobs announce every
+/// draw record and write-back, tens of thousands a frame from many threads,
+/// and waited on that one lock for most of their time. Each thread puts its
+/// bytes, taken at the announcement, into its own box, numbered in the
+/// order taken; whoever takes the feed's lock next ([`feed`]) queues every
+/// box's announcements in that order first, as if each had taken the lock
+/// itself then. A box that holds [`BOX_BYTES`] is queued at once.
+const SMALL: usize = 4096;
+const BOXES: usize = 16;
+const BOX_BYTES: usize = 64 << 10;
+
+struct Waiting {
+    /// The order taken, over all boxes.
+    number: u64,
+    address: usize,
+    len: u32,
+    /// Where its bytes lie in the box's `bytes`.
+    at: u32,
+    event: Event,
+}
+
+struct Box_ {
+    bytes: Vec<u8>,
+    waiting: Vec<Waiting>,
+}
+
+static BOX: [Mutex<Box_>; BOXES] = [const { Mutex::new(Box_ { bytes: Vec::new(), waiting: Vec::new() }) }; BOXES];
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// Whether a box may hold announcements (set after each is put in).
+static BOXED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static MY_BOX: usize = {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % BOXES
+    };
+}
+
+fn box_lock(i: usize) -> std::sync::MutexGuard<'static, Box_> {
+    BOX[i].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Puts the small announcement `[address, address + len)` in this thread's
+/// box; with the box full, queues every box.
+fn boxed(address: usize, len: usize, event: Event) {
+    let i = MY_BOX.with(|i| *i);
+    let full = {
+        let mut b = box_lock(i);
+        let at = b.bytes.len();
+        b.bytes.resize(at + len, 0);
+        take(address, b.bytes[at..].as_mut_ptr(), len);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        b.waiting.push(Waiting { number, address, len: len as u32, at: at as u32, event });
+        BOXED.store(true, Ordering::Release);
+        b.bytes.len() >= BOX_BYTES
+    };
+    if full {
+        drop(feed());
+    }
+}
+
+/// Queues every box's announcements in the order they were taken, under
+/// the feed's lock (`feed`). Boxes are only ever locked after the feed's
+/// lock or alone.
+fn unbox(feed: &mut Feed) {
+    if !BOXED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let mut boxes: Vec<std::sync::MutexGuard<'static, Box_>> = (0..BOXES).map(box_lock).collect();
+    let mut order = std::mem::take(&mut feed.order);
+    order.clear();
+    for (i, b) in boxes.iter().enumerate() {
+        order.extend(b.waiting.iter().enumerate().map(|(k, w)| (w.number, i as u32, k as u32)));
+    }
+    order.sort_unstable_by_key(|o| o.0);
+    for &(_, i, k) in &order {
+        let b = &boxes[i as usize];
+        let w = &b.waiting[k as usize];
+        let Some(heap) = &feed.heap else {
+            count(DROPPED, 1);
+            count(DROPPED + 1, u64::from(w.len));
+            continue;
+        };
+        let (start, end) = (heap.start, heap.end);
+        let w_end = w.address + w.len as usize;
+        let (from, to) = (w.address.max(start), w_end.min(end));
+        if from >= to {
+            continue;
+        }
+        let whole = [(from, to)];
+        let cut;
+        let pieces: &[(usize, usize)] = if feed.cards_own.iter().any(|&(a, z)| a < to && z > from) {
+            cut = outside(from, to, &feed.cards_own);
+            &cut
+        } else {
+            &whole
+        };
+        let mut kept = 0;
+        for &(a, z) in pieces {
+            // SAFETY: the box's bytes of `[w.address, w_end)` from `w.at`.
+            let src = unsafe { b.bytes.as_ptr().add(w.at as usize + (a - w.address)) };
+            let mut made = None;
+            let mut done = feed.queue_from(start, a, z, Some(src), &mut made);
+            if let Err(want) = done {
+                // (Made with the lock held: boxes wait for it in order.)
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        continue;
+                    }
+                }
+                done = feed.queue_from(start, a, z, Some(src), &mut made);
+            }
+            if done.is_ok() {
+                kept += z - a;
+                count(2 * w.event as usize, 1);
+                count(2 * w.event as usize + 1, (z - a) as u64);
+                #[cfg(feature = "diagnostics")]
+                if let Feed { follow, model: Some(model), .. } = feed {
+                    follow.stated(a, z, w.event, model, start);
+                }
+            }
+        }
+        if kept < to - from {
+            count(REFUSED, 1);
+            count(REFUSED + 1, (to - from - kept) as u64);
+        }
+    }
+    for b in &mut boxes {
+        b.bytes.clear();
+        b.waiting.clear();
+        if b.bytes.capacity() > 2 * BOX_BYTES {
+            b.bytes.shrink_to(BOX_BYTES + SMALL);
+        }
+    }
+    feed.order = order;
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -499,6 +663,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    if stop != 0 && len <= SMALL && boxes_on() {
+        boxed(address, len, event);
         return;
     }
     // Where the bytes not yet queued begin, and upload memory made for the
@@ -1609,7 +1777,7 @@ fn lie_line(frames: f64) {
 
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
-    QUEUED.load(Ordering::Acquire)
+    QUEUED.load(Ordering::Acquire) || BOXED.load(Ordering::Acquire)
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
@@ -1674,4 +1842,11 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             crate::host::retire(q.buffer);
         }
     }
+}
+
+/// `LARP_HEAP_BOXES=0` turns [`boxed`] announcements off (each takes the
+/// feed's lock, as before).
+fn boxes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_BOXES").map_or(true, |v| v.trim() != "0"))
 }
