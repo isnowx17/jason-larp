@@ -12,6 +12,8 @@ affiliated with or endorsed by the game's developer or publisher.
 | Area | Change |
 |---|---|
 | Button prompts | `LARP_PROMPTS=auto` shows keyboard key caps unless a PlayStation pad is connected or `LARP_CONTROLS=pad` is set. A connected XInput pad alone (Steam Input, remappers, wireless dongles) no longer switches to Xbox icons. `LARP_PROMPTS=xbox` keeps them. |
+| First start | The game gets its input once the compute pipelines are made, not the whole queue; graphics and mesh pipelines are made in the background while you play (`LARP_FAST_START=0` turns this off). |
+| Pipeline log | Every 10 s while pipelines are queued, `play.log` says how many were made and where the time went (shader translation or the driver's compile), and names makes over 10 s. |
 
 ## Building
 

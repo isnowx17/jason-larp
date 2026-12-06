@@ -716,7 +716,7 @@ fn make_here(p: &Pending) {
     p.make();
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p.computes());
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -933,12 +933,59 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// faster than the workers make it, so a queue that long empty has no
 /// more coming before a button is pressed. Held once: the pipelines the title creates
 /// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
+/// are made beside the title. With [`fast_start`] the hold ends once no
+/// compute pipeline is queued or being made.
 pub fn holding_input() -> bool {
     HOLD.load(Ordering::Relaxed)
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
+
+/// Compute pipelines queued and not made yet: what [`fast_start`] holds
+/// the title for.
+static COMPUTE_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// With [`fast_start`], the hold does not end sooner than this after the
+/// progress starts: the title creates its first batch within 4 s of its
+/// first creation, and a run without a list has queued no compute
+/// pipeline before that.
+const FAST_START_EARLIEST: Duration = Duration::from_secs(10);
+
+/// Whether the title gets its input, and its world starts, once every
+/// compute pipeline is made, with the graphics pipelines still queued made
+/// beside it by fewer workers ([`background_workers`]): `LARP_FAST_START`,
+/// on unless `0`.
+///
+/// Compute pipelines are the slowest to make by far (seconds each, against
+/// milliseconds for most graphics ones), the title creates all of them
+/// before its world, and a dispatch dropped loses what later passes and
+/// frames read ([`Pending::lasting`]): they are all made first, as without
+/// it. A cold start then spent most of its time on the mesh pipelines of
+/// the world's materials (24,809, about a second each with 24 compiles in
+/// flight on a 32-thread laptop), of which a session draws with a few
+/// thousand. Off, the title is held until the whole queue is made.
+fn fast_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_FAST_START").ok();
+        let on = !matches!(raw.as_deref().map(str::trim), Some("0" | "off" | "false"));
+        tracing::info!(
+            on,
+            "pipelines: fast start (LARP_FAST_START): input and the world wait for the compute pipelines only, \
+             graphics pipelines are made beside the title"
+        );
+        on
+    })
+}
+
+/// How many workers stay once a [`fast_start`] hold ends: a quarter of the
+/// logical processors (at least 2, at most the count before), below the
+/// title's threads, so the game keeps its processors while the rest of the
+/// queue is made.
+fn background_workers(steady: usize) -> usize {
+    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    steady.min((logical / 4).max(2))
+}
 
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
@@ -956,28 +1003,47 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// list named the batch ([`listed`]) the queue is empty by then, and this
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
+///
+/// With [`fast_start`] it returns once no compute pipeline is queued or
+/// being made: the world starts with graphics pipelines still queued, and
+/// a draw with one waits for it ([`ready`]).
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    let fast = fast_start();
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    let held = || if fast { &COMPUTE_WAITING } else { &WAITING }.load(Ordering::Relaxed) > 0;
+    while held() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
-    tracing::info!(
-        queued_at_its_start = waiting,
-        ms = began.elapsed().as_millis() as u64,
-        "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
-    );
+    if fast {
+        tracing::info!(
+            queued_at_its_start = waiting,
+            graphics_left = WAITING.load(Ordering::Relaxed),
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every compute pipeline was made \
+             (fast start)"
+        );
+    } else {
+        tracing::info!(
+            queued_at_its_start = waiting,
+            ms = began.elapsed().as_millis() as u64,
+            "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
+        );
+    }
 }
 
 /// Pipelines made of those ever queued (by workers and by title threads).
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 
-/// One left the queue made.
-fn finished() {
+/// One left the queue made (`compute`: a compute pipeline).
+fn finished(compute: bool) {
     FINISHED.fetch_add(1, Ordering::Relaxed);
+    if compute {
+        COMPUTE_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
     if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
         say_drained();
     }
@@ -999,11 +1065,30 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut timing = Timing::now();
+        let began = Instant::now();
+        let mut no_compute_since: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
             if waiting > 0 && timing.at.elapsed() >= TIMING_EVERY {
                 timing = timing.say(waiting);
+            }
+            if HOLD.load(Ordering::Relaxed) && fast_start() && LISTED_QUEUED.load(Ordering::Relaxed) {
+                if COMPUTE_WAITING.load(Ordering::Relaxed) == 0 && began.elapsed() >= FAST_START_EARLIEST {
+                    let since = *no_compute_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= HOLD_EMPTY {
+                        HOLD.store(false, Ordering::Relaxed);
+                        tracing::info!(
+                            made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from),
+                            graphics_left = waiting,
+                            s = began.elapsed().as_secs(),
+                            "pipelines: every compute pipeline is made, the title gets its input (fast start); \
+                             the graphics pipelines left are made beside it"
+                        );
+                    }
+                } else {
+                    no_compute_since = None;
+                }
             }
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1314,6 +1399,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            if p.computes() {
+                COMPUTE_WAITING.fetch_add(1, Ordering::Relaxed);
+            }
         }
         AVAILABLE.notify_one();
     }
@@ -1448,6 +1536,9 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        // With a fast start the hold ends with graphics pipelines queued:
+        // fewer stay to make them beside the game.
+        let steady = if fast_start() { background_workers(steady) } else { steady };
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -1484,7 +1575,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        finished(p.computes());
                     }
                 });
             if let Err(e) = spawned {
