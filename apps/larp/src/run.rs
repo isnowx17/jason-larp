@@ -4,6 +4,12 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+/// The version as the fork's releases name it: `0.1` for 0.1.0, `0.1.1` for 0.1.1.
+fn release_version() -> &'static str {
+    let version = env!("CARGO_PKG_VERSION");
+    version.strip_suffix(".0").unwrap_or(version)
+}
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -25,6 +31,7 @@ pub fn run(
     let prepared = larp_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let build = larp_game::identify(&hash);
+    println!("larp           jason-larp v{}", release_version());
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
