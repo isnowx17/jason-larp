@@ -2986,6 +2986,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let mut lap = BindLap::start();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3074,6 +3075,7 @@ impl State {
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
+            lap.at(BIND_OTHER);
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
@@ -3103,6 +3105,7 @@ impl State {
                 );
                 return false;
             }
+            lap.at(BIND_TABLES);
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
@@ -3120,6 +3123,7 @@ impl State {
             } else {
                 None
             };
+            lap.at(BIND_MEMORY);
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3150,6 +3154,7 @@ impl State {
                 self.scratch.values = values;
             }
             self.scratch.made = made;
+            lap.at(BIND_USER);
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
@@ -3244,6 +3249,7 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            lap.at(BIND_ROOTS);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -3292,11 +3298,13 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            lap.at(BIND_UAVS);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        lap.done();
         true
     }
 
@@ -7394,4 +7402,72 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+
+// --- jason-larp: where `bind`'s time goes (`LARP_BIND_PROFILE=1`) ------------------------------------------
+
+const BIND_OTHER: usize = 0;
+const BIND_TABLES: usize = 1;
+const BIND_MEMORY: usize = 2;
+const BIND_USER: usize = 3;
+const BIND_ROOTS: usize = 4;
+const BIND_UAVS: usize = 5;
+/// Nanoseconds per part of [`State::bind`], then the binds that ran to their end.
+static BIND_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+fn bind_profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_BIND_PROFILE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The time since the last mark, added to a part of `bind` (nothing without `LARP_BIND_PROFILE=1`).
+struct BindLap(Option<std::time::Instant>);
+
+impl BindLap {
+    fn start() -> Self {
+        Self(bind_profile().then(std::time::Instant::now))
+    }
+
+    fn at(&mut self, part: usize) {
+        if let Some(last) = self.0 {
+            let now = std::time::Instant::now();
+            BIND_NS[part].fetch_add((now - last).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.0 = Some(now);
+        }
+    }
+
+    fn done(&mut self) {
+        if self.0.is_some() {
+            self.at(BIND_OTHER);
+            BIND_NS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Says where `bind`'s time went since the last call, over `secs` seconds (with `LARP_BIND_PROFILE=1`).
+pub(crate) fn report_bind_profile(secs: f64) {
+    if !bind_profile() {
+        return;
+    }
+    let take = |i: usize| BIND_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+    let v: Vec<u64> = (0..7).map(take).collect();
+    let binds = v[6];
+    if binds == 0 {
+        return;
+    }
+    let ms_s = |ns: u64| ns as f64 / 1e6 / secs;
+    let total: u64 = v[..6].iter().sum();
+    tracing::info!(
+        "draw bind: {:.0} binds/s, {:.2} us each, {:.1} ms/s on all threads: tables {:.1}, title memory {:.1}, user data {:.1}, root views {:.1}, root uavs {:.1}, the rest {:.1} (ms/s)",
+        binds as f64 / secs,
+        total as f64 / binds as f64 / 1000.0,
+        ms_s(total),
+        ms_s(v[BIND_TABLES]),
+        ms_s(v[BIND_MEMORY]),
+        ms_s(v[BIND_USER]),
+        ms_s(v[BIND_ROOTS]),
+        ms_s(v[BIND_UAVS]),
+        ms_s(v[BIND_OTHER])
+    );
 }
