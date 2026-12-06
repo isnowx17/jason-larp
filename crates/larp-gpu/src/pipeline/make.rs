@@ -52,6 +52,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Made ahead of its first draw because the last run drew it soon
+    /// after one drawn now ([`follow`]): made and kept like one asked for.
+    prefetched: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -83,6 +86,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            prefetched: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -102,6 +106,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            prefetched: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
@@ -155,7 +160,7 @@ impl Pending {
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant.
         let compute = self.computes();
-        let keep_resident = compute || keep_graphics_pipelines();
+        let keep_resident = compute || keep_graphics_pipelines() || self.prefetched.load(Ordering::Relaxed);
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -406,10 +411,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
+        if !p.computes() {
+            first_draw(p);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -634,6 +643,156 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The keys of the graphics pipelines a run drew, in the order of their
+/// first draws: the last run long enough ([`FOLLOW_MIN`]) in
+/// [`FOLLOW_FILE`], this one written to [`FOLLOW_NEXT`] as it goes.
+const FOLLOW_FILE: &str = "asked-pipelines.txt";
+const FOLLOW_NEXT: &str = "asked-pipelines.next.txt";
+/// First draws a run needs for its order to replace the last one's.
+const FOLLOW_MIN: usize = 200;
+/// How far ahead of a first draw the last run's order is followed.
+const FOLLOW_AHEAD: usize = 64;
+/// Pipelines made ahead and not drawn yet, at most: each is kept (about
+/// 0.6 MB of host memory each on an RTX 40 laptop), so a run that goes
+/// elsewhere than the last one holds no more than these for nothing.
+const FOLLOW_OPEN_MAX: u64 = 192;
+
+/// The last run's first draws in order, and where each key first stands.
+struct Follow {
+    order: Vec<String>,
+    at: HashMap<String, usize>,
+}
+
+static FOLLOW: OnceLock<Option<Follow>> = OnceLock::new();
+/// Made ahead and not drawn yet; made ahead in all; of those, drawn since.
+static FOLLOW_OPEN: AtomicU64 = AtomicU64::new(0);
+static FOLLOW_STARTED: AtomicU64 = AtomicU64::new(0);
+static FOLLOW_DRAWN: AtomicU64 = AtomicU64::new(0);
+/// This run's first draws not written to [`FOLLOW_NEXT`] yet.
+static FIRST_DRAWS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether pipelines are made ahead along the last run's first draws
+/// (`LARP_FOLLOW_PIPELINES`, on unless `0`, `off` or `false`).
+fn follow_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_FOLLOW_PIPELINES").as_deref(), Ok("0" | "off" | "false")))
+}
+
+/// The last run's order of first draws. Read once, at the start, before
+/// this run writes its own; the order of the run before replaces it if
+/// that run drew enough.
+fn follow_list() -> Option<&'static Follow> {
+    FOLLOW
+        .get_or_init(|| {
+            if !follow_on() {
+                tracing::info!("pipelines: following the last run's first draws is off (LARP_FOLLOW_PIPELINES=0)");
+                return None;
+            }
+            let dir = super::blobs::dir()?;
+            let next = dir.join(FOLLOW_NEXT);
+            if let Ok(text) = std::fs::read_to_string(&next) {
+                if text.lines().filter(|l| l.len() == 32).count() >= FOLLOW_MIN {
+                    let _ = std::fs::rename(&next, dir.join(FOLLOW_FILE));
+                } else {
+                    let _ = std::fs::remove_file(&next);
+                }
+            }
+            let text = std::fs::read_to_string(dir.join(FOLLOW_FILE)).unwrap_or_default();
+            let order: Vec<String> = text.lines().filter(|l| l.len() == 32).map(str::to_owned).collect();
+            let mut at = HashMap::with_capacity(order.len());
+            for (i, k) in order.iter().enumerate() {
+                at.entry(k.clone()).or_insert(i);
+            }
+            tracing::info!(
+                keys = order.len(),
+                ahead = FOLLOW_AHEAD,
+                held_at_most = FOLLOW_OPEN_MAX,
+                "pipelines: graphics pipelines are made ahead of their first draw along the last run's first draws"
+            );
+            Some(Follow { order, at })
+        })
+        .as_ref()
+}
+
+/// A draw asked for the graphics pipeline `p` for the first time: noted
+/// for the next run, and the pipelines the last run drew next are made
+/// ahead.
+fn first_draw(p: &Arc<Pending>) {
+    if !follow_on() {
+        return;
+    }
+    if p.prefetched.load(Ordering::Relaxed) {
+        FOLLOW_OPEN.fetch_sub(1, Ordering::Relaxed);
+        FOLLOW_DRAWN.fetch_add(1, Ordering::Relaxed);
+    }
+    FIRST_DRAWS.lock().unwrap_or_else(|e| e.into_inner()).push(p.key().to_owned());
+    follow(p.key());
+}
+
+/// Starts the pipelines the last run drew first after `key`, up to
+/// [`FOLLOW_AHEAD`] of them, while fewer than [`FOLLOW_OPEN_MAX`] made
+/// ahead wait for their draw. A worker makes each as a draw's (from its
+/// blob if it has one) and keeps it.
+fn follow(key: &str) {
+    let Some(f) = follow_list() else { return };
+    let Some(&i) = f.at.get(key) else { return };
+    let mut picked = Vec::new();
+    {
+        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_ref() else { return };
+        let open = FOLLOW_OPEN.load(Ordering::Relaxed);
+        for k in f.order.iter().skip(i + 1).take(FOLLOW_AHEAD) {
+            if open + picked.len() as u64 >= FOLLOW_OPEN_MAX {
+                break;
+            }
+            let Some(p) = map.get(k) else { continue };
+            if p.made.get().is_none()
+                && !p.computes()
+                && !p.shaders.is_empty()
+                && super::skipped_shader(&p.shaders).is_none()
+                && p.asked.load(Ordering::Relaxed) == u64::MAX
+                && !p.prefetched.swap(true, Ordering::Relaxed)
+            {
+                picked.push(p.clone());
+            }
+        }
+    }
+    for p in picked {
+        FOLLOW_OPEN.fetch_add(1, Ordering::Relaxed);
+        FOLLOW_STARTED.fetch_add(1, Ordering::Relaxed);
+        start(&p, REQUESTED);
+    }
+}
+
+/// Appends this run's first draws since the last call to [`FOLLOW_NEXT`],
+/// and says how many pipelines were made ahead.
+fn save_first_draws() {
+    let keys = std::mem::take(&mut *FIRST_DRAWS.lock().unwrap_or_else(|e| e.into_inner()));
+    if keys.is_empty() {
+        return;
+    }
+    if let Some(dir) = super::blobs::dir() {
+        use std::io::Write;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(FOLLOW_NEXT))
+            .and_then(|mut file| file.write_all((keys.join("\n") + "\n").as_bytes()));
+        if let Err(error) = written {
+            tracing::warn!(%error, "pipelines: the first draws of this run could not be written");
+        }
+    }
+    let started = FOLLOW_STARTED.load(Ordering::Relaxed);
+    if started > 0 {
+        tracing::info!(
+            "pipelines: made ahead of their first draw so far: {} ({} drawn since, {} waiting for a draw)",
+            started,
+            FOLLOW_DRAWN.load(Ordering::Relaxed),
+            FOLLOW_OPEN.load(Ordering::Relaxed)
+        );
     }
 }
 
@@ -1041,6 +1200,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    let _ = follow_list();
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -1253,6 +1413,7 @@ fn progress() {
             if play_waits_at.elapsed() >= PLAY_WAITS_EVERY {
                 play_waits_at = Instant::now();
                 report_play_waits();
+                save_first_draws();
             }
             if HOLD.load(Ordering::Relaxed) && fast_start() && LISTED_QUEUED.load(Ordering::Relaxed) {
                 if COMPUTE_WAITING.load(Ordering::Relaxed) == 0 && began.elapsed() >= FAST_START_EARLIEST {
