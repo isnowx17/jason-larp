@@ -483,6 +483,21 @@ function launcherAssets(release) {
   return version ? { version, setup, portable } : null;
 }
 
+/**
+ * Runs a PowerShell script in a process of its own that outlives the launcher. A child of ours is in the
+ * job the portable exe's stub keeps its app in, and ends with it: the helper that swapped the exe was gone
+ * before it could. Win32_Process.Create makes the process from the WMI service instead, outside that job.
+ */
+function startOutside(script) {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
+  const command = `powershell.exe -NoProfile -WindowStyle Hidden -EncodedCommand ${encoded}`;
+  const create = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${command}' }; exit $r.ReturnValue`;
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-Command', create], { windowsHide: true }, (err) =>
+      err ? reject(err) : resolve());
+  });
+}
+
 async function updateLauncher(release) {
   if (!app.isPackaged || game.phase !== 'off') return false;
   const found = launcherAssets(release);
@@ -500,22 +515,16 @@ async function updateLauncher(release) {
     });
     selfUpdate = { stage: 'restart' };
     sendState();
-    if (portableFile) {
-      const q = (v) => `'${v.replace(/'/g, "''")}'`;
-      const swap = [
-        `Wait-Process -Id ${process.ppid} -Timeout 120 -ErrorAction SilentlyContinue`,
-        'Start-Sleep -Milliseconds 500',
-        `Move-Item -LiteralPath ${q(target)} -Destination ${q(portableFile)} -Force`,
-        `Start-Process -FilePath ${q(portableFile)}`,
-      ].join('; ');
-      spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', swap], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      }).unref();
-    } else {
-      spawn(target, ['/S', '--force-run'], { detached: true, stdio: 'ignore' }).unref();
-    }
+    const q = (v) => `'${v.replace(/'/g, "''")}'`;
+    const script = portableFile
+      ? [
+          `Wait-Process -Id ${process.ppid} -Timeout 120 -ErrorAction SilentlyContinue`,
+          'Start-Sleep -Milliseconds 500',
+          `Move-Item -LiteralPath ${q(target)} -Destination ${q(portableFile)} -Force`,
+          `Start-Process -FilePath ${q(portableFile)}`,
+        ].join('; ')
+      : `Start-Process -FilePath ${q(target)} -ArgumentList '/S','--force-run' -Wait`;
+    await startOutside(script);
     setTimeout(() => app.quit(), 300);
     return true;
   } catch {
