@@ -260,3 +260,50 @@ option { background: #1c1430; }
 .play.force { background: linear-gradient(90deg, #ff4d6d, #c81d5a); }
 .play:disabled { filter: grayscale(0.5) brightness(0.8); }
 .links { display: flex; gap: 14px; }
+
+/* tabs */
+.tabs { display: flex; gap: 18px; margin: 0 0 14px; }
+.tab {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-family: var(--heavy);
+  font-style: italic;
+  text-transform: uppercase;
+  font-size: 22px;
+  letter-spacing: 0.02em;
+  color: #5d4c80;
+}
+.tab:hover { color: var(--muted); }
+.tab.on {
+  background: var(--grad);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* saves */
+.saves {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 390px;
+  overflow-y: auto;
+  padding-right: 6px;
+}
+.saves::-webkit-scrollbar { width: 6px; }
+.saves::-webkit-scrollbar-thumb { background: var(--line); }
+.save {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 4px 6px 12px;
+  background: var(--field);
+  border: 2px solid var(--line);
+}
+.save.on { border-color: var(--pink); }
+.save .name { font: 600 14px "Segoe UI", sans-serif; }
+.save .chip { min-width: 92px; }
+.saves-foot { display: flex; justify-content: flex-end; margin-top: 12px; }
+.saves-empty { color: var(--muted); font-size: 13px; padding: 8px 2px; }

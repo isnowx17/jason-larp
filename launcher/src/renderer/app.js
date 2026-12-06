@@ -131,6 +131,62 @@ function renderSelfUpdate(s) {
   play.dataset.phase = 'self-update';
 }
 
+let tab = 'settings';
+
+function showTab(name) {
+  tab = name;
+  for (const b of document.querySelectorAll('[data-tab]')) b.classList.toggle('on', b.dataset.tab === name);
+  $('#tab-settings').hidden = name !== 'settings';
+  $('#tab-saves').hidden = name !== 'saves';
+}
+
+function renderSaves(s, locked) {
+  const sv = s.saves;
+  const host = $('#saves-list');
+  const busy = sv.busy && sv.busy.stage !== 'failed' ? sv.busy : null;
+  host.replaceChildren();
+  if (!sv.list) {
+    const p = document.createElement('div');
+    p.className = 'saves-empty';
+    p.textContent = 'Loading';
+    host.append(p);
+  } else if (!sv.list.length) {
+    const p = document.createElement('div');
+    p.className = 'saves-empty';
+    p.textContent = sv.busy && sv.busy.error ? 'Could not load the saves' : 'No saves';
+    host.append(p);
+  }
+  for (const name of sv.list || []) {
+    const row = document.createElement('div');
+    row.className = 'save';
+    const label = document.createElement('span');
+    label.className = 'name';
+    label.textContent = name;
+    const button = document.createElement('button');
+    button.className = 'chip small';
+    const span = document.createElement('span');
+    let text = 'Install';
+    if (busy && busy.name === name) {
+      text = busy.stage === 'download' && Number.isFinite(busy.percent) ? `${busy.percent}%` : 'Installing';
+    } else if (sv.installed === name) {
+      text = 'Installed';
+      row.classList.add('on');
+    } else if (sv.busy && sv.busy.stage === 'failed' && sv.busy.name === name) {
+      text = 'Retry';
+      button.title = sv.busy.error || '';
+    }
+    span.textContent = text;
+    button.append(span);
+    button.disabled = locked || Boolean(busy) || sv.installed === name;
+    button.addEventListener('click', async () => render(await api.installSave(name)));
+    row.append(label, button);
+    host.append(row);
+  }
+  const restore = $('#restore-saves');
+  restore.hidden = !sv.backup;
+  restore.disabled = locked || Boolean(busy);
+}
+
 function render(s) {
   if (s.selfUpdate) return renderSelfUpdate(s);
   $('#settings-panel').hidden = !s.found;
@@ -155,6 +211,7 @@ function render(s) {
     b.disabled = locked;
   }
   renderFields(s, locked);
+  renderSaves(s, locked);
 
   const dirEl = $('#game-dir');
   dirEl.textContent = s.gameDir || '—';
@@ -202,6 +259,13 @@ $('#play').addEventListener('click', async () => {
   if (phase === 'update') return render(await api.update());
   render(phase === 'off' ? await api.play() : await api.stop());
 });
+for (const b of document.querySelectorAll('[data-tab]')) {
+  b.addEventListener('click', async () => {
+    showTab(b.dataset.tab);
+    if (b.dataset.tab === 'saves') render(await api.savesList());
+  });
+}
+$('#restore-saves').addEventListener('click', async () => render(await api.restoreSaves()));
 $('#choose-install').addEventListener('click', async () => render(await api.chooseInstall()));
 for (const b of document.querySelectorAll('[data-console]')) {
   b.addEventListener('click', async () => render(await api.setConsole(b.dataset.console)));

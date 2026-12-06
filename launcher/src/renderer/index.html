@@ -26,8 +26,11 @@
 
     <section class="panel" id="settings-panel">
       <div class="bar"></div>
-      <h2>Settings</h2>
-      <div class="rows">
+      <div class="tabs">
+        <button class="tab on" data-tab="settings">Settings</button>
+        <button class="tab" data-tab="saves">Saves</button>
+      </div>
+      <div class="rows" id="tab-settings">
         <div class="row">
           <label>Console</label>
           <div class="seg" id="console">
@@ -42,6 +45,12 @@
             <span class="path" id="game-dir"></span>
             <button class="chip small" id="choose-game"><span>Change</span></button>
           </div>
+        </div>
+      </div>
+      <div id="tab-saves" hidden>
+        <div class="saves" id="saves-list"></div>
+        <div class="saves-foot">
+          <button class="chip small" id="restore-saves"><span>Restore my save</span></button>
         </div>
       </div>
     </section>

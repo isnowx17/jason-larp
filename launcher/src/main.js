@@ -8,6 +8,10 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { spawn, execFile } = require('node:child_process');
 
+// JLL_USER_DATA: another folder for the launcher's own settings (tests; Electron reads AppData from Windows,
+// not from %APPDATA%).
+if (process.env.JLL_USER_DATA) app.setPath('userData', process.env.JLL_USER_DATA);
+
 const RELEASES = 'https://github.com/isnowx17/jason-larp/releases';
 
 // --- the launcher's own settings -------------------------------------------------------------------------
@@ -217,6 +221,7 @@ function state() {
     updating,
     selfUpdate,
     launcher: app.getVersion(),
+    saves: savesState(dir),
     fields,
     game: game,
   };
@@ -566,6 +571,98 @@ async function applyUpdate() {
   }
 }
 
+// --- saves ----------------------------------------------------------------------------------------------
+// The saves AmericasLauncher offers: the zips in the saves folder of its GitHub repository
+// (isaac-btw/AmericasLauncher, GPL-3.0), each holding a saves\ folder laid out as data\<title>\saves.
+// Installing one keeps the folder's own saves aside the first time (saves-before-jason-larp), which
+// Restore puts back.
+
+const SAVES_API = 'https://api.github.com/repos/isaac-btw/AmericasLauncher/contents/saves';
+
+/** The saves offered ({ name, url }), null until listed; the install under way or failed. */
+let saves = null;
+let saving = null;
+
+function titleDir(dir) {
+  const settings = settingsFile(dir);
+  return settings ? path.dirname(settings) : path.join(dir, 'data', '7952987A');
+}
+
+const savesBackup = (dir) => path.join(titleDir(dir), 'saves-before-jason-larp');
+
+async function listSaves() {
+  try {
+    const res = await fetch(SAVES_API, { headers: GITHUB });
+    if (!res.ok) throw new Error(`saves: ${res.status}`);
+    const files = await res.json();
+    saves = files
+      .filter((f) => f.type === 'file' && /\.zip$/i.test(f.name))
+      .map((f) => ({ name: f.name.replace(/\.zip$/i, ''), url: f.download_url }));
+  } catch (e) {
+    saves = [];
+    saving = { stage: 'failed', error: String((e && e.message) || e) };
+  }
+  sendState();
+}
+
+async function installSave(name) {
+  const dir = findLarpDir();
+  const save = saves && saves.find((s) => s.name === name);
+  if (!dir || !save || game.phase !== 'off' || (saving && saving.stage !== 'failed')) return;
+  const temp = path.join(app.getPath('temp'), `jason-larp-save-${Date.now()}`);
+  try {
+    saving = { name, stage: 'download', percent: 0 };
+    sendState();
+    fs.mkdirSync(temp, { recursive: true });
+    const zip = path.join(temp, 'save.zip');
+    await download(save.url, zip, (f) => {
+      saving = { name, stage: 'download', percent: Math.floor(f * 100) };
+      sendState();
+    });
+    saving = { name, stage: 'extract' };
+    sendState();
+    await unzip(zip, path.join(temp, 'unpacked'));
+    const from = path.join(temp, 'unpacked', 'saves');
+    if (!fs.existsSync(from)) throw new Error('no saves folder in the zip');
+    const title = titleDir(dir);
+    const target = path.join(title, 'saves');
+    const backup = savesBackup(dir);
+    fs.mkdirSync(title, { recursive: true });
+    if (!fs.existsSync(backup) && fs.existsSync(target)) fs.renameSync(target, backup);
+    else fs.rmSync(target, { recursive: true, force: true });
+    fs.cpSync(from, target, { recursive: true });
+    writeConfig({ installedSave: { dir, name } });
+    saving = null;
+  } catch (e) {
+    saving = { name, stage: 'failed', error: String((e && e.message) || e) };
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+    sendState();
+  }
+}
+
+function restoreSaves() {
+  const dir = findLarpDir();
+  if (!dir || game.phase !== 'off') return;
+  const backup = savesBackup(dir);
+  if (!fs.existsSync(backup)) return;
+  const target = path.join(titleDir(dir), 'saves');
+  fs.rmSync(target, { recursive: true, force: true });
+  fs.renameSync(backup, target);
+  writeConfig({ installedSave: null });
+  saving = null;
+}
+
+function savesState(dir) {
+  const installed = readConfig().installedSave;
+  return {
+    list: saves ? saves.map((s) => s.name) : null,
+    busy: saving,
+    installed: installed && installed.dir === dir ? installed.name : null,
+    backup: fs.existsSync(savesBackup(dir)),
+  };
+}
+
 // --- the window ------------------------------------------------------------------------------------------
 
 let win = null;
@@ -600,6 +697,9 @@ function createWindow() {
   if (shot) {
     win.webContents.once('did-finish-load', () => {
       setTimeout(async () => {
+        // JLL_SHOT_JS_FILE: a script run in the page first; the picture is taken when its promise ends.
+        const file = process.env.JLL_SHOT_JS_FILE;
+        if (file) await win.webContents.executeJavaScript(fs.readFileSync(file, 'utf8')).catch(() => {});
         const image = await win.webContents.capturePage();
         fs.writeFileSync(shot.slice('--shot='.length), image.toPNG());
         app.quit();
@@ -645,6 +745,21 @@ ipcMain.handle('choose-larp', async () => {
 });
 ipcMain.handle('choose-game', async () => {
   await chooseGameDir();
+  return state();
+});
+ipcMain.handle('saves-list', async () => {
+  if (!saves || (saving && saving.stage === 'failed' && !saving.name)) {
+    saving = null;
+    await listSaves();
+  }
+  return state();
+});
+ipcMain.handle('save-install', (_e, name) => {
+  installSave(name);
+  return state();
+});
+ipcMain.handle('save-restore', () => {
+  restoreSaves();
   return state();
 });
 ipcMain.handle('update', () => {
