@@ -13,6 +13,7 @@ affiliated with or endorsed by the game's developer or publisher.
 |---|---|
 | Button prompts | `LARP_PROMPTS=auto` shows keyboard key caps unless a PlayStation pad is connected or `LARP_CONTROLS=pad` is set. A connected XInput pad alone (Steam Input, remappers, wireless dongles) no longer switches to Xbox icons. `LARP_PROMPTS=xbox` keeps them. |
 | First start | The game gets its input once the compute pipelines are made, not the whole queue; graphics and mesh pipelines are made in the background while you play (`LARP_FAST_START=0` turns this off). |
+| Tiled shadows | The tiled sun and hair shadow programs (`CS_ShadowRenderTiled*`) translate exactly on 32-lane hosts (NVIDIA), in place of forms where each half of a console wave decided on its own and drew 16 x 16 blocks. From [gamingwithhomie/larp#432](https://github.com/gamingwithhomie/larp/pull/432) by brunofgmag. |
 | Pipeline log | Every 10 s while pipelines are queued, `play.log` says how many were made and where the time went (shader translation or the driver's compile), and names makes over 10 s. |
 
 ## Building
