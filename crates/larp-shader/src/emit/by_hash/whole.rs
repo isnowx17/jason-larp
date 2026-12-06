@@ -47,6 +47,56 @@
     // idiom, so its form on a host of 32-lane waves was the approximate one of each host wave
     // on its own. ConsoleBranches: 111 group barriers (WaveWide 115).
     (0x2620618869072a85, Rule::ConsoleBranches),
+    // CS_DeferredFallback_Voxels (294e7cdd91ebd1f1), _BVH (f8f712930c606707) and _Fallback
+    // (40bc5fd052acfdf4), 64 threads (one console wave per group): two loops over the set
+    // bits of the union of the lanes' masks (Voxels: the unions over all 64 lanes at 0x2e48
+    // and 0x3b80, `s_or_saveexec_b64 .., -1`, DPP rows, `v_permlanex16_b32`, `v_readlane_b32`
+    // of lanes 32 and 0; the bit picked by `s_ff1_i32_b32` at 0x2edc and 0x3c0c, its record
+    // loaded for the whole wave right after), and twelve first-lane reads. Each host wave on
+    // its own took the union of its half only, so its lanes went through fewer records than
+    // the console's. WaveWideMade: 27, 27 and 25 group barriers (ConsoleBranches 35, 35, 33;
+    // WaveWide 59, 59, 57).
+    (0x294e7cdd91ebd1f1, Rule::WaveWideMade),
+    (0xf8f712930c606707, Rule::WaveWideMade),
+    (0x40bc5fd052acfdf4, Rule::WaveWideMade),
+    // CS_Gather (b2711644ca5566cc) and CS_Gather_Reference (0903802745985664), 64 threads:
+    // five unions over all 64 lanes (0x253c-0x4ff8 in CS_Gather), three bit loops on them
+    // (`s_ff1_i32_b32` at 0x25ac, 0x2674, 0x506c) and six first-lane reads, all taken per
+    // host wave in their last form. ConsoleBranches: 35 group barriers each (WaveWide 43
+    // and 47; WaveWideMade gives no exact form).
+    (0xb2711644ca5566cc, Rule::ConsoleBranches),
+    (0x0903802745985664, Rule::ConsoleBranches),
+    // CS_ResolveVBuffer_Voxels (64 threads): three unions over all 64 lanes (0x174c-0x4f24)
+    // with their bit loops (0x17d0, 0x423c, 0x4fbc), ten first-lane reads. ConsoleBranches:
+    // 45 group barriers (WaveWide 53).
+    (0xa893b565f10994b2, Rule::ConsoleBranches),
+    // CS_ResolveVolumetrics (64 threads): a union over all 64 lanes (0x2280-0x22b0) and its
+    // bit loop (0x2314), twelve first-lane reads. ConsoleBranches: 17 group barriers
+    // (WaveWide 55).
+    (0x89ed0b981f99573c, Rule::ConsoleBranches),
+    // CS_ClusterLightsWorldSpaceIntensityBased (64 threads): 33 first-lane reads
+    // (0xc8-0x2ad0) and two bit loops (`s_ff1_i32_b32` at 0x1a7c and 0x25dc), all taken per
+    // host wave in its last form. WaveWideMade: 37 group barriers (ConsoleBranches 49,
+    // WaveWide 51).
+    (0x55d2bce91ec9abcc, Rule::WaveWideMade),
+    // CS_TraceShadowRays_Fullres (64 threads), the sibling of the ScreenSpaceOnlyFullRes
+    // program above: `s_bcnt1_i32_b64` of masks (from 0x1220), unions over all 64 lanes
+    // (0x1cf4-0x1ea4) and first-lane atomics with `v_mbcnt` places (`buffer_atomic_add`
+    // 0x1fb8-0x21b4, `buffer_atomic_umax` 0x215c). ConsoleBranches: 5 group barriers, as
+    // many as its approximate form.
+    (0x4e816e1ef600ddcf, Rule::ConsoleBranches),
+    // CS_DenoiseShadowMaskPoissonDisc (b1eb5db361c10621) and its Packed variant
+    // (c07823591d4c66c0), 64 threads: sixteen first-lane reads each, taken per host wave in
+    // their last form. ConsoleBranches: 1 group barrier, as their approximate form.
+    (0xb1eb5db361c10621, Rule::ConsoleBranches),
+    (0xc07823591d4c66c0, Rule::ConsoleBranches),
+    // CS_EntityFireResolve_Scalarized (2e92491c2ae5472b and da903250b26c2b55), 64 threads:
+    // scalarized like CS_ProjDecalResolve_Scalarized above, the whole wave going by its
+    // first lane's records (42 and 48 first-lane reads, `s_ff1_i32_b64` of masks at 0x344 /
+    // 0x368 and 0x1e70 / 0x1ea0). ConsoleBranches: 15 and 17 group barriers (WaveWide 37
+    // and 71).
+    (0x2e92491c2ae5472b, Rule::ConsoleBranches),
+    (0xda903250b26c2b55, Rule::ConsoleBranches),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
