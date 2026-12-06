@@ -29,8 +29,13 @@ The program is `target\release\larp.exe`.
 
 ## Installing over an existing Larp folder
 
-Replace `bin\larp.exe` in a working Larp folder (a gamingwithhomie/larp release, or AmericasLauncher's
-`%LOCALAPPDATA%\CNF-Larp`) with `target\release\larp.exe`. Keep the old file to go back.
+Each [release](https://github.com/isnowx17/jason-larp/releases) has an update zip
+(`jason-larp-v<version>-windows-nvidia-UPDATE.zip`): extract it over a working Larp folder (a
+gamingwithhomie/larp release, or AmericasLauncher's `%LOCALAPPDATA%\CNF-Larp`). It replaces `bin\larp.exe` and
+`bin\shader-replace`; keep the old `bin\larp.exe` to go back. From a build: copy `target\release\larp.exe` and
+`target\shader-replace` there the same way.
+
+The version is at the top of `play.log` (`larp jason-larp v0.1`).
 
 ## Documentation
 
