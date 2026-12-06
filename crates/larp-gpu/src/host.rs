@@ -13268,7 +13268,11 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | larp {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        // Our own window is named for the layer already; a title's window
+        // gets the name beside its own.
+        let ours = String::from_utf16_lossy(caption) == WINDOW_NAME;
+        let name = if ours { String::new() } else { format!(" {WINDOW_NAME}") };
+        let text = format!(" |{name} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -14634,6 +14638,9 @@ fn switch_borderless(hwnd: HWND) {
     }
 }
 
+/// The name of our window, and in the caption of a title's.
+const WINDOW_NAME: &str = "jason-larp";
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.
@@ -14658,7 +14665,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("larp"),
+            w!("jason-larp"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
