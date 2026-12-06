@@ -1,0 +1,381 @@
+// Jason Larp Launcher: the main process. It finds the Larp folder (bin\larp.exe and bin\launch.ps1 beside
+// options.ini), reads and writes the options the game starts with (options.ini) and the layer's settings
+// (data\<title>\settings.ini) line by line so their comments stay, starts the game through bin\launch.ps1
+// as series-s.cmd and series-x.cmd do, and follows it through the process list and logs\play.log.
+
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawn, execFile } = require('node:child_process');
+
+const RELEASES = 'https://github.com/isnowx17/jason-larp/releases';
+
+// --- the launcher's own settings -------------------------------------------------------------------------
+
+const configFile = () => path.join(app.getPath('userData'), 'config.json');
+
+function readConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(configFile(), 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function writeConfig(change) {
+  const config = { ...readConfig(), ...change };
+  fs.mkdirSync(path.dirname(configFile()), { recursive: true });
+  fs.writeFileSync(configFile(), JSON.stringify(config, null, 2));
+  return config;
+}
+
+// --- the Larp folder ---------------------------------------------------------------------------------------
+
+function isLarpDir(dir) {
+  return Boolean(dir)
+    && fs.existsSync(path.join(dir, 'bin', 'larp.exe'))
+    && fs.existsSync(path.join(dir, 'bin', 'launch.ps1'))
+    && fs.existsSync(path.join(dir, 'options.ini'));
+}
+
+function findLarpDir() {
+  const candidates = [
+    readConfig().larpDir,
+    process.env.PORTABLE_EXECUTABLE_DIR,
+    path.dirname(process.execPath),
+    process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'CNF-Larp'),
+  ];
+  return candidates.find(isLarpDir) || null;
+}
+
+/** The folder under data\ that holds the title's settings.ini. */
+function settingsFile(dir) {
+  const data = path.join(dir, 'data');
+  let names = [];
+  try {
+    names = fs.readdirSync(data);
+  } catch {
+    return null;
+  }
+  for (const name of names) {
+    const file = path.join(data, name, 'settings.ini');
+    if (fs.existsSync(file)) return file;
+  }
+  return null;
+}
+
+// --- ini files, line by line ---------------------------------------------------------------------------
+
+function readText(file) {
+  let text = fs.readFileSync(file, 'utf8');
+  const bom = text.charCodeAt(0) === 0xfeff;
+  if (bom) text = text.slice(1);
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  return { lines: text.split(/\r?\n/), bom, eol };
+}
+
+function writeText(file, { lines, bom, eol }) {
+  fs.writeFileSync(file, (bom ? '﻿' : '') + lines.join(eol), 'utf8');
+}
+
+const KEY_LINE = /^\s*([A-Za-z0-9_]+)\s*=\s*(.*?)\s*$/;
+
+/** Where `key` stands (in `section`, or anywhere if none), with the values its comment lists. */
+function findKey(lines, key, section) {
+  let current = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const head = line.match(/^\s*\[(.+)\]\s*$/);
+    if (head) {
+      current = head[1];
+      continue;
+    }
+    const m = line.match(KEY_LINE);
+    if (!m || m[1] !== key || (section && current !== section)) continue;
+    let values = null;
+    for (let j = i - 1; j >= 0 && /^\s*;/.test(lines[j]); j--) {
+      const v = lines[j].match(/^\s*;\s*Values:\s*(.+?)(?:\.\s|\.$|$)/);
+      if (v) {
+        values = v[1].split(',').map((s) => s.trim()).filter(Boolean);
+        break;
+      }
+    }
+    return { index: i, value: m[2], values };
+  }
+  return null;
+}
+
+function iniGet(file, key, section) {
+  try {
+    return findKey(readText(file).lines, key, section);
+  } catch {
+    return null;
+  }
+}
+
+function iniSet(file, key, value, section) {
+  const text = readText(file);
+  const found = findKey(text.lines, key, section);
+  if (!found) throw new Error(`${key} not in ${file}`);
+  const old = text.lines[found.index];
+  text.lines[found.index] = old.replace(/=\s*.*$/, `= ${value}`);
+  writeText(file, text);
+}
+
+// --- what the window shows -------------------------------------------------------------------------------
+
+/** options.ini's keys the launcher sets, and the values its comments name. */
+const OPTIONS = {
+  resolution: ['default', '3840x2160', '2560x1440', '1920x1080', '1664x936', '1280x720'],
+  frame_rate: ['30', '40', '60'],
+};
+
+/** settings.ini's [picture] keys the launcher sets (their values come from the file's comments). */
+const PICTURE = ['upscaler', 'upscaler_mode', 'frame_generation', 'reflex', 'motion_blur', 'first_person'];
+
+/** Values for keys the menu over the game (F10) wrote without a comment (crates/larp-game settings.rs). */
+const FALLBACK = { first_person: ['default', 'off', 'on'] };
+
+const valuesOf = (key, at) => (at && (at.values || FALLBACK[key])) || null;
+
+let version = null;
+
+function readVersion(dir) {
+  version = null;
+  execFile(path.join(dir, 'bin', 'larp.exe'), ['--version'], { windowsHide: true, timeout: 10000 }, (err, out) => {
+    const m = !err && String(out).match(/(\d+)\.(\d+)\.(\d+)/);
+    version = m ? (m[3] === '0' ? `${m[1]}.${m[2]}` : `${m[1]}.${m[2]}.${m[3]}`) : null;
+    sendState();
+  });
+}
+
+function state() {
+  const dir = findLarpDir();
+  if (!dir) return { found: false };
+  const options = path.join(dir, 'options.ini');
+  const settings = settingsFile(dir);
+  const fields = [];
+  for (const [key, values] of Object.entries(OPTIONS)) {
+    const at = iniGet(options, key);
+    if (at) fields.push({ file: 'options', key, value: at.value, values });
+  }
+  if (settings) {
+    for (const key of PICTURE) {
+      const at = iniGet(settings, key, 'picture');
+      const values = valuesOf(key, at);
+      if (values) fields.push({ file: 'settings', key, value: at.value, values });
+    }
+  }
+  const gameDir = iniGet(options, 'game_dir');
+  return {
+    found: true,
+    dir,
+    gameDir: gameDir ? gameDir.value : '',
+    gameFound: Boolean(gameDir && fs.existsSync(path.join(gameDir.value, 'game_scarlett_master.exe'))),
+    console: readConfig().console === 'x' ? 'x' : 's',
+    version,
+    fields,
+    game: game,
+  };
+}
+
+// --- the game ------------------------------------------------------------------------------------------------
+
+/** What the game is doing: off, starting, preparing (with a percent), playing or closing. */
+let game = { phase: 'off' };
+let child = null;
+
+function running(callback) {
+  execFile('tasklist', ['/FI', 'IMAGENAME eq larp.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, out) => {
+    callback(!err && /"larp\.exe"/i.test(String(out)));
+  });
+}
+
+/** The end of the run's log: whether the title has its input, and how far the pipelines are. */
+function progress(dir) {
+  for (const name of ['play.log.err', 'play.log']) {
+    const file = path.join(dir, 'logs', name);
+    let text;
+    try {
+      const stat = fs.statSync(file);
+      const fd = fs.openSync(file, 'r');
+      const size = Math.min(stat.size, 256 * 1024);
+      const buffer = Buffer.alloc(size);
+      fs.readSync(fd, buffer, 0, size, stat.size - size);
+      fs.closeSync(fd);
+      text = buffer.toString('utf8');
+    } catch {
+      continue;
+    }
+    if (/gets its input/.test(text)) return { input: true };
+    const timings = [...text.matchAll(/finished=(\d+)[^\n]*?waiting=(\d+)/g)];
+    const queued = text.match(/queued=(\d+)/);
+    if (timings.length) {
+      const [, finished, waiting] = timings[timings.length - 1].map(Number);
+      const all = finished + waiting;
+      return { input: false, percent: all ? Math.floor((finished / all) * 100) : 0 };
+    }
+    return { input: false, percent: queued ? 0 : null };
+  }
+  return { input: false, percent: null };
+}
+
+function watch() {
+  const dir = findLarpDir();
+  running((up) => {
+    const before = game.phase;
+    if (!up) {
+      if (game.phase !== 'starting' || !child) game = { phase: 'off' };
+    } else if (game.phase !== 'closing') {
+      const p = dir ? progress(dir) : { input: true };
+      game = p.input ? { phase: 'playing' } : { phase: 'preparing', percent: p.percent };
+    }
+    if (before !== game.phase || game.phase === 'preparing') sendState();
+  });
+}
+
+function launch() {
+  const dir = findLarpDir();
+  if (!dir || child || game.phase !== 'off') return;
+  const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', path.join(dir, 'bin', 'launch.ps1')];
+  if (readConfig().console !== 'x') args.push('-SeriesS');
+  child = spawn('powershell.exe', args, { cwd: dir, windowsHide: true, stdio: 'ignore', detached: true });
+  game = { phase: 'starting' };
+  child.on('exit', () => {
+    child = null;
+    game = { phase: 'off' };
+    sendState();
+  });
+  child.on('error', () => {
+    child = null;
+    game = { phase: 'off' };
+    sendState();
+  });
+  sendState();
+}
+
+function stop() {
+  if (game.phase === 'off') return;
+  const force = game.phase === 'closing';
+  game = { phase: 'closing' };
+  sendState();
+  if (force) {
+    execFile('taskkill', ['/IM', 'larp.exe', '/F'], { windowsHide: true }, () => {});
+    return;
+  }
+  const close = 'Get-Process larp -ErrorAction SilentlyContinue | ForEach-Object { $null = $_.CloseMainWindow() }';
+  execFile('powershell.exe', ['-NoProfile', '-Command', close], { windowsHide: true }, () => {});
+}
+
+// --- the window ------------------------------------------------------------------------------------------
+
+let win = null;
+
+function sendState() {
+  if (win && !win.isDestroyed()) win.webContents.send('state', state());
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1080,
+    height: 720,
+    resizable: false,
+    maximizable: false,
+    frame: false,
+    backgroundColor: '#0c0913',
+    icon: path.join(__dirname, '..', 'assets', 'icon.png'),
+    title: 'Jason Larp Launcher',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.once('ready-to-show', () => win.show());
+
+  // `--shot=<file.png>`: the window's picture once it has drawn, then quit (for checking the look).
+  const shot = process.argv.find((a) => a.startsWith('--shot='));
+  if (shot) {
+    win.webContents.once('did-finish-load', () => {
+      setTimeout(async () => {
+        const image = await win.webContents.capturePage();
+        fs.writeFileSync(shot.slice('--shot='.length), image.toPNG());
+        app.quit();
+      }, 1500);
+    });
+  }
+}
+
+ipcMain.handle('state', () => state());
+ipcMain.handle('set', (_e, { file, key, value }) => {
+  const dir = findLarpDir();
+  if (!dir) return state();
+  if (file === 'options' && OPTIONS[key] && OPTIONS[key].includes(value)) {
+    iniSet(path.join(dir, 'options.ini'), key, value);
+  } else if (file === 'settings' && PICTURE.includes(key)) {
+    const settings = settingsFile(dir);
+    const at = settings && iniGet(settings, key, 'picture');
+    const values = valuesOf(key, at);
+    if (values && values.includes(value)) iniSet(settings, key, value, 'picture');
+  }
+  return state();
+});
+ipcMain.handle('console', (_e, which) => {
+  writeConfig({ console: which === 'x' ? 'x' : 's' });
+  return state();
+});
+ipcMain.handle('play', () => {
+  launch();
+  return state();
+});
+ipcMain.handle('stop', () => {
+  stop();
+  return state();
+});
+ipcMain.handle('choose-larp', async () => {
+  const pick = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+  const dir = pick.canceled ? null : pick.filePaths[0];
+  if (dir && isLarpDir(dir)) {
+    writeConfig({ larpDir: dir });
+    readVersion(dir);
+  }
+  return state();
+});
+ipcMain.handle('choose-game', async () => {
+  const dir = findLarpDir();
+  if (!dir) return state();
+  const pick = await dialog.showOpenDialog(win, { properties: ['openDirectory'] });
+  const gameDir = pick.canceled ? null : pick.filePaths[0];
+  if (gameDir && fs.existsSync(path.join(gameDir, 'game_scarlett_master.exe'))) {
+    iniSet(path.join(dir, 'options.ini'), 'game_dir', gameDir);
+  }
+  return state();
+});
+ipcMain.handle('open', (_e, what) => {
+  const dir = findLarpDir();
+  if (what === 'releases') return shell.openExternal(RELEASES);
+  if (!dir) return null;
+  if (what === 'folder') return shell.openPath(dir);
+  if (what === 'log') {
+    const log = path.join(dir, 'logs', 'play.log');
+    return shell.openPath(fs.existsSync(log) ? log : path.join(dir, 'logs'));
+  }
+  return null;
+});
+ipcMain.handle('window', (_e, action) => {
+  if (action === 'minimize') win.minimize();
+  if (action === 'close') win.close();
+});
+
+app.whenReady().then(() => {
+  const dir = findLarpDir();
+  if (dir) readVersion(dir);
+  createWindow();
+  setInterval(watch, 2000);
+  watch();
+});
+
+app.on('window-all-closed', () => app.quit());

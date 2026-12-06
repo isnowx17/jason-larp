@@ -1,0 +1,45 @@
+{
+  "name": "jason-larp-launcher",
+  "productName": "Jason Larp Launcher",
+  "version": "0.1.0",
+  "description": "Launcher for jason-larp",
+  "main": "src/main.js",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "scripts": {
+    "start": "electron .",
+    "logo": "node tools/make-logo.mjs",
+    "dist": "electron-builder --win portable nsis"
+  },
+  "build": {
+    "appId": "com.isnowx17.jasonlarp.launcher",
+    "productName": "Jason Larp Launcher",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "src/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "portable",
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "portable": {
+      "artifactName": "JasonLarpLauncher-${version}-portable.exe"
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0",
+    "pngjs": "^7.0.0"
+  }
+}

@@ -40,6 +40,21 @@ gamingwithhomie/larp release, or AmericasLauncher's `%LOCALAPPDATA%\CNF-Larp`). 
 
 The version is at the top of `play.log` (`larp jason-larp v0.1`).
 
+## Launcher
+
+`launcher/` is Jason Larp Launcher, an Electron app for a Larp folder (`%LOCALAPPDATA%\CNF-Larp` is found by
+itself; another folder can be chosen): it starts the game through `bin\launch.ps1` as Series S or Series X,
+sets the options the game starts with (`options.ini`) and the layer's picture settings
+(`data\<title>\settings.ini`) without touching their comments, and follows the game (starting, pipelines
+being prepared, playing).
+
+```pwsh
+cd launcher
+npm install
+npm start          # run it
+npm run dist       # dist\JasonLarpLauncher-<version>-portable.exe and an installer
+```
+
 ## Documentation
 
 The guides in [`docs/`](docs/) come from gamingwithhomie/larp and apply to this fork:

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'">
+  <title>Jason Larp Launcher</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="stripes"></div>
+
+  <header class="titlebar">
+    <div class="drag"></div>
+    <button class="tb" data-window="minimize" aria-label="Küçült"><span>&#8211;</span></button>
+    <button class="tb close" data-window="close" aria-label="Kapat"><span>&#10005;</span></button>
+  </header>
+
+  <main id="main" hidden>
+    <section class="hero">
+      <img class="logo" src="../../assets/logo.png" alt="Jason Larp">
+      <div class="meta">
+        <div class="status" id="status"><i class="dot"></i><span id="status-text"></span></div>
+        <div class="version" id="version"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="bar"></div>
+      <h2>Ayarlar</h2>
+      <div class="rows">
+        <div class="row">
+          <label>Konsol</label>
+          <div class="seg" id="console">
+            <button class="chip" data-console="s"><span>Series S</span></button>
+            <button class="chip" data-console="x"><span>Series X</span></button>
+          </div>
+        </div>
+        <div id="fields"></div>
+        <div class="row">
+          <label>Oyun klasörü</label>
+          <div class="path-row">
+            <span class="path" id="game-dir"></span>
+            <button class="chip small" id="choose-game"><span>Değiştir</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <footer class="actions">
+      <button class="play" id="play"><span id="play-text">Oyna</span></button>
+      <div class="links">
+        <button class="chip" data-open="folder"><span>Klasör</span></button>
+        <button class="chip" data-open="log"><span>Günlük</span></button>
+        <button class="chip" data-open="releases"><span>Sürümler</span></button>
+      </div>
+    </footer>
+  </main>
+
+  <main id="missing" class="missing" hidden>
+    <img class="logo" src="../../assets/logo.png" alt="Jason Larp">
+    <div class="status warn"><i class="dot"></i><span>Larp klasörü bulunamadı</span></div>
+    <button class="play" id="choose-larp"><span>Klasör seç</span></button>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
