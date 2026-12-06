@@ -528,6 +528,34 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Where the time of this thread's [`pipeline`] calls went since the last
+/// [`take_phases`]: reading the cached blob, creating the pipeline from it,
+/// compiling it without one. For the report of what draws waited for in play
+/// (`super::make`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Phases {
+    pub(crate) read: std::time::Duration,
+    pub(crate) from_blob: std::time::Duration,
+    pub(crate) compiled: std::time::Duration,
+}
+
+thread_local! {
+    static PHASES: std::cell::Cell<Option<Phases>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_phases(p: Phases) {
+    let sum = match PHASES.get() {
+        Some(q) => Phases { read: q.read + p.read, from_blob: q.from_blob + p.from_blob, compiled: q.compiled + p.compiled },
+        None => p,
+    };
+    PHASES.set(Some(sum));
+}
+
+/// The [`Phases`] of this thread's [`pipeline`] calls since the last take.
+pub(crate) fn take_phases() -> Option<Phases> {
+    PHASES.take()
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -553,7 +581,9 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let looked = store.map_or(Found::Absent, |store| read(store, name));
+    let read_took = began.elapsed();
+    let (found, replace) = match looked {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -563,6 +593,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
+                    note_phases(Phases { read: read_took, from_blob: created.elapsed(), ..Phases::default() });
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -608,6 +639,7 @@ fn pipeline_in<T>(
         create(None)?
     };
     COUNTS.without[kind].add(created.elapsed());
+    note_phases(Phases { read: read_took, compiled: created.elapsed(), ..Phases::default() });
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(

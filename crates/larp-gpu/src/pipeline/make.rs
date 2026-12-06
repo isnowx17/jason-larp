@@ -579,6 +579,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+        let _ = super::blobs::take_phases();
         make_here(p);
     } else {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
@@ -599,14 +600,22 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    let phases = if here { super::blobs::take_phases() } else { None };
+    if !holding_input() {
+        note_play_wait(waited, here, phases);
+    }
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
+        if nth <= 64 || nth.is_power_of_two() {
+            let ph = phases.unwrap_or_default();
             tracing::info!(
                 ms = waited.as_millis() as u64,
+                blob_read_ms = ph.read.as_millis() as u64,
+                created_from_blob_ms = ph.from_blob.as_millis() as u64,
+                compiled_ms = ph.compiled.as_millis() as u64,
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
@@ -626,6 +635,59 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// Waits of draws and dispatches for their pipelines in play since the
+/// last report ([`report_play_waits`]): count, total, longest (us); of those
+/// made on the waiting thread: count, their total, and where it went (blob
+/// read, creation from the blob, compile; us) with the counts from a blob
+/// and compiled.
+static PLAY_WAITS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+fn note_play_wait(waited: Duration, here: bool, phases: Option<super::blobs::Phases>) {
+    let us = |d: Duration| d.as_micros() as u64;
+    PLAY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+    PLAY_WAITS[1].fetch_add(us(waited), Ordering::Relaxed);
+    PLAY_WAITS[2].fetch_max(us(waited), Ordering::Relaxed);
+    if here {
+        PLAY_WAITS[3].fetch_add(us(waited), Ordering::Relaxed);
+        if let Some(ph) = phases {
+            PLAY_WAITS[4].fetch_add(us(ph.read), Ordering::Relaxed);
+            PLAY_WAITS[5].fetch_add(us(ph.from_blob), Ordering::Relaxed);
+            PLAY_WAITS[6].fetch_add(us(ph.compiled), Ordering::Relaxed);
+            let i = if ph.compiled > Duration::ZERO { 8 } else { 7 };
+            PLAY_WAITS[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// How often [`report_play_waits`] is said.
+const PLAY_WAITS_EVERY: Duration = Duration::from_secs(10);
+
+/// Says the waits for pipelines in play since the last line, if any.
+fn report_play_waits() {
+    let take = |i: usize| PLAY_WAITS[i].swap(0, Ordering::Relaxed);
+    let v: Vec<u64> = (0..PLAY_WAITS.len()).map(take).collect();
+    if v[0] == 0 {
+        return;
+    }
+    let ms = |us: u64| us as f64 / 1000.0;
+    let rest = v[3].saturating_sub(v[4] + v[5] + v[6]);
+    tracing::info!(
+        "pipelines: draws and dispatches waited for their pipelines in play since the last line: {} waits, {:.0} ms in all, \
+         longest {:.0} ms; made on the waiting thread in {:.0} ms: {} from their blobs (read {:.0} ms, created {:.0} ms), \
+         {} compiled ({:.0} ms), the rest (translation, setup) {:.0} ms",
+        v[0],
+        ms(v[1]),
+        ms(v[2]),
+        ms(v[3]),
+        v[7],
+        ms(v[4]),
+        ms(v[5]),
+        v[8],
+        ms(v[6]),
+        ms(rest)
+    );
 }
 
 /// A wait for a pipeline long enough to be seen as a hitch.
@@ -1171,6 +1233,7 @@ fn progress() {
         let mut no_compute_since: Option<Instant> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut play_waits_at = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if keep_graphics_pipelines() && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL {
@@ -1186,6 +1249,10 @@ fn progress() {
             let waiting = WAITING.load(Ordering::Relaxed);
             if waiting > 0 && timing.at.elapsed() >= TIMING_EVERY {
                 timing = timing.say(waiting);
+            }
+            if play_waits_at.elapsed() >= PLAY_WAITS_EVERY {
+                play_waits_at = Instant::now();
+                report_play_waits();
             }
             if HOLD.load(Ordering::Relaxed) && fast_start() && LISTED_QUEUED.load(Ordering::Relaxed) {
                 if COMPUTE_WAITING.load(Ordering::Relaxed) == 0 && began.elapsed() >= FAST_START_EARLIEST {
