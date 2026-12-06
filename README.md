@@ -48,7 +48,8 @@ sets the options the game starts with (`options.ini`) and the layer's picture se
 (`data\<title>\settings.ini`) without touching their comments, and follows the game (starting, pipelines
 being prepared, playing). Without a Larp folder it offers Download Jason Larp (the community package with
 jason-larp's update over it); with an older jason-larp release, Update; at start it updates itself when the
-latest release carries a newer launcher.
+latest release carries a newer launcher. Its Saves tab installs the saves AmericasLauncher offers (the
+`saves` folder of isaac-btw/AmericasLauncher) and puts your own save back with Restore.
 
 ```pwsh
 cd launcher
