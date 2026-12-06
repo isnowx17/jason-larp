@@ -231,7 +231,6 @@ function state() {
 
 /** What the game is doing: off, starting, preparing (with a percent), playing or closing. */
 let game = { phase: 'off' };
-let child = null;
 
 function running(callback) {
   execFile('tasklist', ['/FI', 'IMAGENAME eq larp.exe', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, out) => {
@@ -273,7 +272,7 @@ function watch() {
   running((up) => {
     const before = game.phase;
     if (!up) {
-      if (game.phase !== 'starting' || !child) game = { phase: 'off' };
+      if (game.phase !== 'starting' || Date.now() - startedAt > STARTING_FOR) game = { phase: 'off' };
     } else if (game.phase !== 'closing') {
       const p = dir ? progress(dir) : { input: true };
       game = p.input ? { phase: 'playing' } : { phase: 'preparing', percent: p.percent };
@@ -282,20 +281,25 @@ function watch() {
   });
 }
 
+/** When Play was pressed: the game counts as starting until larp.exe shows, at most this long. */
+let startedAt = 0;
+const STARTING_FOR = 90 * 1000;
+
+/**
+ * Starts bin\launch.ps1 as series-s.cmd and series-x.cmd do, through the WMI service (startOutside): a
+ * child of ours started detached had no console and its PowerShell ended at once without running the
+ * script, and one started attached would be in the portable exe's job and end with the launcher.
+ */
 function launch() {
   const dir = findLarpDir();
-  if (!dir || child || game.phase !== 'off') return;
+  if (!dir || game.phase !== 'off') return;
+  const q = (v) => `'${v.replace(/'/g, "''")}'`;
   const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', path.join(dir, 'bin', 'launch.ps1')];
   if (readConfig().console !== 'x') args.push('-SeriesS');
-  child = spawn('powershell.exe', args, { cwd: dir, windowsHide: true, stdio: 'ignore', detached: true });
+  const script = `Set-Location -LiteralPath ${q(dir)}; & powershell.exe ${args.map((a) => q(a)).join(' ')}`;
   game = { phase: 'starting' };
-  child.on('exit', () => {
-    child = null;
-    game = { phase: 'off' };
-    sendState();
-  });
-  child.on('error', () => {
-    child = null;
+  startedAt = Date.now();
+  startOutside(script).catch(() => {
     game = { phase: 'off' };
     sendState();
   });
