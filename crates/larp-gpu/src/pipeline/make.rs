@@ -1518,6 +1518,7 @@ fn progress() {
             }
             if play_waits_at.elapsed() >= PLAY_WAITS_EVERY {
                 crate::draw::report_bind_profile(play_waits_at.elapsed().as_secs_f64());
+                crate::submitzones::report(play_waits_at.elapsed().as_secs_f64());
                 play_waits_at = Instant::now();
                 report_play_waits();
                 save_first_draws();

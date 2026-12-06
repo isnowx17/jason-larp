@@ -129,30 +129,36 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let timed = lap_push(place);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let timed = lap_push(Place::Lock);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, timed };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, timed }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.timed {
+            lap_pop();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +173,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    lap_to(place);
     if !larp_tracy::ON {
         return;
     }
@@ -192,4 +199,88 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+/// `LARP_SUBMIT_PROFILE=1`: each place's own time (places entered inside it
+/// not counted), summed over all threads and reported every 10 s.
+fn profile() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUBMIT_PROFILE").is_ok_and(|v| v.trim() == "1"))
+}
+
+const PLACES: usize = Place::FrameWait as usize + 1;
+static PLACE_NS: [std::sync::atomic::AtomicU64; PLACES] = [const { std::sync::atomic::AtomicU64::new(0) }; PLACES];
+static PLACE_N: [std::sync::atomic::AtomicU64; PLACES] = [const { std::sync::atomic::AtomicU64::new(0) }; PLACES];
+
+thread_local! {
+    static LAPS: RefCell<Vec<(Place, std::time::Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn credit(place: Place, since: std::time::Instant, now: std::time::Instant) {
+    PLACE_NS[place as usize].fetch_add((now - since).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn lap_push(place: Place) -> bool {
+    if !profile() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    LAPS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some(top) = l.last_mut() {
+            credit(top.0, top.1, now);
+            top.1 = now;
+        }
+        PLACE_N[place as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        l.push((place, now));
+    });
+    true
+}
+
+fn lap_pop() {
+    let now = std::time::Instant::now();
+    LAPS.with(|l| {
+        let mut l = l.borrow_mut();
+        if let Some((place, since)) = l.pop() {
+            credit(place, since, now);
+        }
+        if let Some(top) = l.last_mut() {
+            top.1 = now;
+        }
+    });
+}
+
+fn lap_to(place: Place) {
+    if !profile() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    LAPS.with(|l| {
+        if let Some(top) = l.borrow_mut().last_mut() {
+            credit(top.0, top.1, now);
+            PLACE_N[place as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *top = (place, now);
+        }
+    });
+}
+
+const NAMES: [&str; PLACES] = [
+    "lock", "plan", "blocked", "sweep", "begin", "ask once", "steps", "preludes", "flush", "snapshots", "pieces send",
+    "texture send", "small send", "card before", "execute", "after", "sync", "title ECL", "join", "most", "land",
+    "release", "present", "signal", "wait", "frame wait",
+];
+
+/// With `LARP_SUBMIT_PROFILE=1`: the places' own time over the last `secs`.
+pub(crate) fn report(secs: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !profile() {
+        return;
+    }
+    let mut parts: Vec<(f64, &str, u64)> = (0..PLACES)
+        .map(|i| (PLACE_NS[i].swap(0, Relaxed) as f64 / 1e6 / secs, NAMES[i], PLACE_N[i].swap(0, Relaxed)))
+        .filter(|p| p.0 >= 0.05)
+        .collect();
+    parts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let text: Vec<String> = parts.iter().map(|(ms, name, n)| format!("{name} {ms:.1} ({:.0}/s)", *n as f64 / secs)).collect();
+    tracing::info!("submit profile, own ms a second over all threads: {}", text.join(", "));
 }
