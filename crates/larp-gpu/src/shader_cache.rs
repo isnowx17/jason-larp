@@ -44,9 +44,15 @@ pub(crate) fn counts() -> (u64, u64) {
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// [`CACHE_EPOCH`], and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+/// jason-larp: in place of the package version, which every release raises (one number for the layer and
+/// its launcher) and which made every first start after an update translate everything again. The
+/// translator's own sources are in the key already; raise this by hand for a change elsewhere that alters
+/// what a translation is given.
+const CACHE_EPOCH: &str = "jason-larp-1";
+
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -62,7 +68,7 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hash.update(CACHE_EPOCH.as_bytes());
         hash.update(&limit.to_le_bytes());
         // So are the view heap's null slot (it differs by host GPU) and the
         // null slot that ends the title's slots there (it follows from the

@@ -597,7 +597,15 @@ async function listSaves() {
     const files = await res.json();
     saves = files
       .filter((f) => f.type === 'file' && /\.zip$/i.test(f.name))
-      .map((f) => ({ name: f.name.replace(/\.zip$/i, ''), url: f.download_url }));
+      // download_url leaves a name's '%' and spaces as they are ("saves/%100 Story.zip"), which a fetch reads
+      // as an escape: the URL is made here from the path, each part encoded.
+      .map((f) => ({
+        name: f.name.replace(/\.zip$/i, ''),
+        url: `https://raw.githubusercontent.com/isaac-btw/AmericasLauncher/HEAD/${f.path
+          .split('/')
+          .map(encodeURIComponent)
+          .join('/')}`,
+      }));
   } catch (e) {
     saves = [];
     saving = { stage: 'failed', error: String((e && e.message) || e) };
