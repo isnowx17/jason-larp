@@ -104,7 +104,7 @@ function renderInstall(s) {
   $('#status').className = `status ${cls}`;
   $('#status').title = inst && inst.error ? inst.error : '';
   $('#status-text').textContent = text;
-  $('#version').textContent = s.launcher ? `Launcher v${s.launcher}` : '';
+  $('#version').textContent = s.launcher ? `v${s.launcher}` : '';
   $('#install-dir').textContent = s.installBase || '';
   $('#install-dir').title = s.installBase || '';
   $('#choose-install').disabled = busy;
@@ -146,8 +146,8 @@ function render(s) {
   if (s.game.phase === 'off' && !s.gameFound) text = 'Game folder missing';
   $('#status').className = `status ${s.game.phase === 'off' && !s.gameFound ? 'warn' : phase.cls}`;
   $('#status-text').textContent = text;
-  const larp = s.release ? `v${s.release}` : s.version ? `v${s.version}` : '';
-  $('#version').textContent = [larp, s.launcher ? `Launcher v${s.launcher}` : ''].filter(Boolean).join('  ·  ');
+  const shown = s.release || s.version || s.launcher;
+  $('#version').textContent = shown ? `v${shown}` : '';
 
   const locked = s.game.phase !== 'off';
   for (const b of document.querySelectorAll('[data-console]')) {
