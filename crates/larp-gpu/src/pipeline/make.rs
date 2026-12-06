@@ -659,6 +659,12 @@ const FOLLOW_AHEAD: usize = 64;
 /// 0.6 MB of host memory each on an RTX 40 laptop), so a run that goes
 /// elsewhere than the last one holds no more than these for nothing.
 const FOLLOW_OPEN_MAX: u64 = 192;
+/// Pipelines made ahead at once, at most: eight side by side made each a
+/// creation from its blob of about 130 ms (4 ms on the drawing thread
+/// alone) and the drawing thread's own six times slower.
+const FOLLOW_PARALLEL: u64 = 2;
+/// Pipelines made ahead being made now.
+static FOLLOW_MAKING: AtomicU64 = AtomicU64::new(0);
 
 /// The last run's first draws in order, and where each key first stands.
 struct Follow {
@@ -763,7 +769,7 @@ fn follow(key: &str) {
     for p in picked {
         FOLLOW_OPEN.fetch_add(1, Ordering::Relaxed);
         FOLLOW_STARTED.fetch_add(1, Ordering::Relaxed);
-        start(&p, REQUESTED);
+        start(&p, FOLLOWED);
     }
 }
 
@@ -1023,7 +1029,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if state != QUEUED && state != FOLLOWED && state != REQUESTED {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1662,9 +1668,12 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// Made ahead of its first draw along the last run's ([`follow`]): ahead
+/// of the queued, behind those asked for, [`FOLLOW_PARALLEL`] at a time.
+const FOLLOWED: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 struct Queue {
     /// Compute pipelines, made ahead of the graphics variants: the slowest
@@ -1674,6 +1683,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    followed: VecDeque<Arc<Pending>>,
 }
 
 impl Queue {
@@ -1682,6 +1692,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            followed: VecDeque::new(),
         }
     }
 
@@ -1695,6 +1706,8 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == FOLLOWED {
+            self.followed.push_back(p.clone());
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
@@ -1703,22 +1716,40 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[cfg(test)]
     fn pop(&mut self) -> Option<Arc<Pending>> {
+        self.pop_with().map(|(p, _)| p)
+    }
+
+    /// [`Queue::pop`], and whether the pipeline is one made ahead
+    /// ([`FOLLOWED`]): those asked for first, then while fewer than
+    /// [`FOLLOW_PARALLEL`] made ahead are being made one of those, then the
+    /// queued.
+    fn pop_with(&mut self) -> Option<(Arc<Pending>, bool)> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some((p, false));
+        }
+        if FOLLOW_MAKING.load(Ordering::Relaxed) < FOLLOW_PARALLEL
+            && let Some(p) = std::iter::from_fn(|| self.followed.pop_front())
+                .find(|p| p.queue_state.load(Ordering::Relaxed) == FOLLOWED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            FOLLOW_MAKING.fetch_add(1, Ordering::Relaxed);
+            return Some((p, true));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
+        let p = std::iter::from_fn(|| self.compute_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             .or_else(|| {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, false))
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
@@ -1750,10 +1781,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next() -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
+        if let Some(p) = queue.pop_with() {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -1895,11 +1926,16 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next();
+                        let (p, followed) = next();
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]).
-                        let raise = raised_now(holding_input(), raise_in_hold());
+                        // little to do ([`raise_in_hold`]), nor for a pipeline
+                        // a draw or dispatch waits for or one made ahead of its
+                        // draw ([`follow`]): with the world loading, a worker
+                        // below the title's threads held draws waiting for it.
+                        let raise = raised_now(holding_input(), raise_in_hold())
+                            || followed
+                            || p.asked.load(Ordering::Relaxed) != u64::MAX;
                         if raised != Some(raise) {
                             raised = Some(raise);
                             // SAFETY: a plain call on our own thread.
@@ -1914,6 +1950,11 @@ fn workers() -> bool {
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        if followed {
+                            let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            FOLLOW_MAKING.fetch_sub(1, Ordering::Relaxed);
+                            AVAILABLE.notify_one();
+                        }
                         say_slow(&p, began.elapsed());
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
