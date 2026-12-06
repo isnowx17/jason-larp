@@ -385,7 +385,7 @@ async function installLarp(into) {
     setInstall('download', 0);
     fs.mkdirSync(downloads, { recursive: true });
     const [larp, jason] = await Promise.all([
-      latestAsset('gamingwithhomie/larp', /windows-nvidia-FULL\.zip$/i),
+      latestAsset('gamingwithhomie/larp', /windows(?:-nvidia)?-FULL\.zip$/i),
       latestAsset('isnowx17/jason-larp', /windows-nvidia-UPDATE\.zip$/i),
     ]);
     const total = larp.size + jason.size || 1;
