@@ -3,26 +3,26 @@ const api = window.launcher;
 const $ = (s) => document.querySelector(s);
 
 const LABEL = {
-  resolution: 'Çözünürlük',
-  frame_rate: 'FPS',
-  upscaler: 'Ölçekleyici',
-  upscaler_mode: 'Ölçek modu',
-  frame_generation: 'Kare üretimi',
+  resolution: 'Resolution',
+  frame_rate: 'Frame rate',
+  upscaler: 'Upscaler',
+  upscaler_mode: 'Upscaler mode',
+  frame_generation: 'Frame generation',
   reflex: 'Reflex',
-  motion_blur: 'Hareket bulanıklığı',
-  first_person: 'Birinci şahıs',
+  motion_blur: 'Motion blur',
+  first_person: 'First person',
 };
 
 const VALUE = {
-  default: 'Varsayılan',
-  off: 'Kapalı',
-  on: 'Açık',
+  default: 'Default',
+  off: 'Off',
+  on: 'On',
   dlss: 'DLSS',
   fsr: 'FSR',
-  quality: 'Kalite',
-  balanced: 'Dengeli',
-  performance: 'Performans',
-  'ultra performance': 'Ultra performans',
+  quality: 'Quality',
+  balanced: 'Balanced',
+  performance: 'Performance',
+  'ultra performance': 'Ultra performance',
   boost: 'Boost',
 };
 
@@ -32,11 +32,11 @@ const valueText = (key, v) => {
 };
 
 const PHASE = {
-  off: { text: 'Hazır', cls: '' },
-  starting: { text: 'Açılıyor', cls: 'busy' },
-  preparing: { text: 'Hazırlanıyor', cls: 'busy' },
-  playing: { text: 'Oyunda', cls: 'live' },
-  closing: { text: 'Kapanıyor', cls: 'warn' },
+  off: { text: 'Ready', cls: '' },
+  starting: { text: 'Starting', cls: 'busy' },
+  preparing: { text: 'Preparing', cls: 'busy' },
+  playing: { text: 'Playing', cls: 'live' },
+  closing: { text: 'Closing', cls: 'warn' },
 };
 
 let shape = '';
@@ -91,8 +91,8 @@ function render(s) {
 
   const phase = PHASE[s.game.phase] ?? PHASE.off;
   let text = phase.text;
-  if (s.game.phase === 'preparing' && Number.isFinite(s.game.percent)) text += ` %${s.game.percent}`;
-  if (s.game.phase === 'off' && !s.gameFound) text = 'Oyun klasörü yok';
+  if (s.game.phase === 'preparing' && Number.isFinite(s.game.percent)) text += ` ${s.game.percent}%`;
+  if (s.game.phase === 'off' && !s.gameFound) text = 'Game folder missing';
   $('#status').className = `status ${s.game.phase === 'off' && !s.gameFound ? 'warn' : phase.cls}`;
   $('#status-text').textContent = text;
   $('#version').textContent = s.version ? `v${s.version}` : '';
@@ -114,7 +114,7 @@ function render(s) {
   play.classList.toggle('stop', ['starting', 'preparing', 'playing'].includes(s.game.phase));
   play.classList.toggle('force', s.game.phase === 'closing');
   $('#play-text').textContent =
-    s.game.phase === 'off' ? 'Oyna' : s.game.phase === 'closing' ? 'Zorla kapat' : 'Kapat';
+    s.game.phase === 'off' ? 'Play' : s.game.phase === 'closing' ? 'Force close' : 'Close';
   play.disabled = s.game.phase === 'off' && !s.gameFound;
   play.dataset.phase = s.game.phase;
 }

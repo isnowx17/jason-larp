@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'">
@@ -11,8 +11,8 @@
 
   <header class="titlebar">
     <div class="drag"></div>
-    <button class="tb" data-window="minimize" aria-label="Küçült"><span>&#8211;</span></button>
-    <button class="tb close" data-window="close" aria-label="Kapat"><span>&#10005;</span></button>
+    <button class="tb" data-window="minimize" aria-label="Minimize"><span>&#8211;</span></button>
+    <button class="tb close" data-window="close" aria-label="Close"><span>&#10005;</span></button>
   </header>
 
   <main id="main" hidden>
@@ -26,10 +26,10 @@
 
     <section class="panel">
       <div class="bar"></div>
-      <h2>Ayarlar</h2>
+      <h2>Settings</h2>
       <div class="rows">
         <div class="row">
-          <label>Konsol</label>
+          <label>Console</label>
           <div class="seg" id="console">
             <button class="chip" data-console="s"><span>Series S</span></button>
             <button class="chip" data-console="x"><span>Series X</span></button>
@@ -37,29 +37,29 @@
         </div>
         <div id="fields"></div>
         <div class="row">
-          <label>Oyun klasörü</label>
+          <label>Game folder</label>
           <div class="path-row">
             <span class="path" id="game-dir"></span>
-            <button class="chip small" id="choose-game"><span>Değiştir</span></button>
+            <button class="chip small" id="choose-game"><span>Change</span></button>
           </div>
         </div>
       </div>
     </section>
 
     <footer class="actions">
-      <button class="play" id="play"><span id="play-text">Oyna</span></button>
+      <button class="play" id="play"><span id="play-text">Play</span></button>
       <div class="links">
-        <button class="chip" data-open="folder"><span>Klasör</span></button>
-        <button class="chip" data-open="log"><span>Günlük</span></button>
-        <button class="chip" data-open="releases"><span>Sürümler</span></button>
+        <button class="chip" data-open="folder"><span>Folder</span></button>
+        <button class="chip" data-open="log"><span>Log</span></button>
+        <button class="chip" data-open="releases"><span>Releases</span></button>
       </div>
     </footer>
   </main>
 
   <main id="missing" class="missing" hidden>
     <img class="logo" src="../../assets/logo.png" alt="Jason Larp">
-    <div class="status warn"><i class="dot"></i><span>Larp klasörü bulunamadı</span></div>
-    <button class="play" id="choose-larp"><span>Klasör seç</span></button>
+    <div class="status warn"><i class="dot"></i><span>Larp folder not found</span></div>
+    <button class="play" id="choose-larp"><span>Choose folder</span></button>
   </main>
 
   <script src="app.js"></script>
