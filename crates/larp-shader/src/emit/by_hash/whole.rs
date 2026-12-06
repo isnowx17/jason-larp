@@ -18,6 +18,35 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
+    // CS_GenerateShadowMasks (bc76c37f9fa3672b) and CS_GenerateShadowMasks_Raytraced
+    // (12b0005a30bc18a9): HairOnly's siblings (64 threads, one 8 x 8-pixel tile per console
+    // wave) with the same wave-wide values at other places: the tile's box from eight
+    // reductions over all 64 lanes (0x70f8-0x7348 / 0x7098-0x72e8: `s_or_saveexec_b64 .., -1`,
+    // DPP rows, `v_permlanex16_b32`, `v_readlane_b32`), the list loop in which lane n tests
+    // entries n, n + 64, ... against it (its step at 0x7598 / 0x7530), `s_bcnt1_i32_b64` of
+    // masks choosing the path of the whole tile (from 0x1b74 / 0x1b4c), and first-lane atomics
+    // of the tile's results with counts over its lanes (0x77fc-0x7a40 / 0x776c-0x79b0). Their
+    // last form on a host of 32-lane waves took every mask and lane read per host wave: each
+    // half of a tile had its own box, each entry was tested against one half's box only, and a
+    // tile could take two paths. ConsoleBranches: the exact form with the fewest group
+    // barriers (147 and 149; WaveWide 189 and 191).
+    (0xbc76c37f9fa3672b, Rule::ConsoleBranches),
+    (0x12b0005a30bc18a9, Rule::ConsoleBranches),
+    // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (64 threads, one 8 x 8-pixel tile per console
+    // wave): `s_bcnt1_i32_b64` of masks choosing the whole tile's path (from 0x130c), two
+    // reductions over all 64 lanes (0x602c-0x60b8: `s_or_saveexec_b64 .., -1`,
+    // `v_permlanex16_b32`, `v_readlane_b32`) and first-lane atomics of the tile's result
+    // (0x624c add, 0x62a8 umax). Each host wave on its own took its own path and reduced half
+    // a tile. ConsoleBranches: 81 group barriers (WaveWide 101).
+    (0xeb9a057a81d18c42, Rule::ConsoleBranches),
+    // CS_RTConstantCostShadowsTileClassificationNormalCones (64 threads, one console wave per
+    // group): seven reservations in tile lists (0x2994-0x2e70: `s_bcnt1_i32_b64` of the list's
+    // lanes, `buffer_atomic_add` by the first lane, `v_mbcnt` for each lane's place) beside
+    // waterfall loops over per-lane descriptors (`v_readfirstlane_b32` at 0x168-0x550 and
+    // 0x1810-0x1a78). `lower::wave_local` does not prove the whole program the allocation
+    // idiom, so its form on a host of 32-lane waves was the approximate one of each host wave
+    // on its own. ConsoleBranches: 111 group barriers (WaveWide 115).
+    (0x2620618869072a85, Rule::ConsoleBranches),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
