@@ -998,9 +998,13 @@ fn progress() {
         let mut batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
+        let mut timing = Timing::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
+            if waiting > 0 && timing.at.elapsed() >= TIMING_EVERY {
+                timing = timing.say(waiting);
+            }
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
@@ -1044,6 +1048,89 @@ fn progress() {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
         HOLD.store(false, Ordering::Relaxed);
     }
+}
+
+/// How often [`Timing::say`] logs while pipelines are queued.
+const TIMING_EVERY: Duration = Duration::from_secs(10);
+
+/// The makers' counters at one moment, for the "pipelines: timing" line:
+/// where the workers' time goes (translating shaders, or the host's
+/// compile of what was translated) and how fast the queue goes down.
+struct Timing {
+    at: Instant,
+    finished: u64,
+    compiled: u64,
+    loaded: u64,
+    making_ns: u64,
+    translating_ns: u64,
+    waiting_for_translations_ns: u64,
+}
+
+impl Timing {
+    fn now() -> Self {
+        Self {
+            at: Instant::now(),
+            finished: FINISHED.load(Ordering::Relaxed),
+            compiled: super::blobs::MADE.load(Ordering::Relaxed),
+            loaded: super::blobs::LOADED.load(Ordering::Relaxed),
+            making_ns: WORKER_NS[1].load(Ordering::Relaxed),
+            translating_ns: super::TRANSLATION_NS[0].load(Ordering::Relaxed),
+            waiting_for_translations_ns: super::TRANSLATION_NS[1].load(Ordering::Relaxed),
+        }
+    }
+
+    /// Logs what changed since `self`, and returns the new moment.
+    fn say(self, waiting: u64) -> Self {
+        let now = Self::now();
+        let secs = now.at.duration_since(self.at).as_secs_f64().max(0.001);
+        let finished = now.finished.saturating_sub(self.finished);
+        let s = |later: u64, earlier: u64| later.saturating_sub(earlier) as f64 / 1e9;
+        let making_s = s(now.making_ns, self.making_ns);
+        let translating_s = s(now.translating_ns, self.translating_ns);
+        tracing::info!(
+            finished,
+            per_s = format_args!("{:.1}", finished as f64 / secs),
+            compiled = now.compiled.saturating_sub(self.compiled),
+            loaded_from_blob = now.loaded.saturating_sub(self.loaded),
+            waiting,
+            busy = BUSY.load(Ordering::Relaxed),
+            making_s = format_args!("{making_s:.1}"),
+            translating_s = format_args!("{translating_s:.1}"),
+            waiting_for_translations_s =
+                format_args!("{:.1}", s(now.waiting_for_translations_ns, self.waiting_for_translations_ns)),
+            host_s = format_args!("{:.1}", (making_s - translating_s).max(0.0)),
+            "pipelines: timing over {secs:.0} s"
+        );
+        now
+    }
+}
+
+/// A make that takes longer than this is named in the log ([`say_slow`]).
+const SLOW_MAKE: Duration = Duration::from_secs(10);
+/// The most slow makes named in one run.
+const SLOW_MAKES_NAMED: u64 = 200;
+static SLOW_MAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Names `p` in the log when its making took `took`, past [`SLOW_MAKE`].
+fn say_slow(p: &Pending, took: Duration) {
+    if took < SLOW_MAKE || SLOW_MAKES.fetch_add(1, Ordering::Relaxed) >= SLOW_MAKES_NAMED {
+        return;
+    }
+    let kind = if p.computes() {
+        "compute"
+    } else if p.shaders.iter().any(|s| s.stage == "mesh") {
+        "mesh"
+    } else {
+        "graphics"
+    };
+    let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+    tracing::info!(
+        ms = took.as_millis() as u64,
+        kind,
+        quad_variant = p.base.is_some(),
+        shaders = %shaders.join(", "),
+        "pipeline: slow make"
+    );
 }
 
 /// The progress panel: the count, and a bar under it.
@@ -1393,6 +1480,7 @@ fn workers() -> bool {
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         p.make();
                         BUSY.fetch_sub(1, Ordering::Relaxed);
+                        say_slow(&p, began.elapsed());
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
