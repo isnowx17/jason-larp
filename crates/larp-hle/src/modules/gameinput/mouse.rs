@@ -351,28 +351,28 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "right_stick_up",
         aliases: &["rightstickup"],
         label: "Right Stick Up",
-        about: "Move the camera / right stick up (also used for minigames).",
+        about: "Right stick up while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
         default_text: "I",
     },
     ControlMeta {
         key: "right_stick_down",
         aliases: &["rightstickdown"],
         label: "Right Stick Down",
-        about: "Move the camera / right stick down (also used for minigames).",
+        about: "Right stick down while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
         default_text: "K",
     },
     ControlMeta {
         key: "right_stick_left",
         aliases: &["rightstickleft"],
         label: "Right Stick Left",
-        about: "Move the camera / right stick left (also used for minigames).",
+        about: "Right stick left while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
         default_text: "J",
     },
     ControlMeta {
         key: "right_stick_right",
         aliases: &["rightstickright"],
         label: "Right Stick Right",
-        about: "Move the camera / right stick right (also used for minigames).",
+        about: "Right stick right while the mouse is idle (camera, minigames). Mouse & keyboard mode only.",
         default_text: "L",
     },
     ControlMeta {
@@ -2984,11 +2984,12 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
-/// The right stick from its four keys (`I/J/K/L` by default), normalized to the
-/// unit circle. While flying, a key a pilot-seat flight bind claims (e.g.
-/// `flight_pitch_down = I`) is left out so aircraft controls do not spin the camera.
-fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], flying: bool) -> (f32, f32) {
-    let on = |vk| if !(flying && cfg.flight.claims(vk)) && key_held(keys, vk) { 1.0 } else { 0.0 };
+/// The right stick from its four bindings (I/J/K/L by default), used while
+/// the mouse is idle. Mouse buttons count too, like every other binding.
+/// While flying, a key a pilot-seat flight bind claims (e.g. `flight_pitch_down = I`)
+/// is left out so aircraft controls do not spin the camera.
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState], mb: u32, flying: bool) -> (f32, f32) {
+    let on = |vk| if !(flying && cfg.flight.claims(vk)) && bound_vk_held(keys, mb, vk) { 1.0 } else { 0.0 };
     normalize_unit_circle(
         on(cfg.right_stick_right) - on(cfg.right_stick_left),
         on(cfg.right_stick_up) - on(cfg.right_stick_down),
@@ -3436,7 +3437,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
     // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(&cfg, keys, flying);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -4125,18 +4126,23 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
 
         let defaults = build_bindings(&HashMap::new());
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], false), (0.0, -1.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], false), (-1.0, 0.0));
-        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], false), (1.0, 0.0));
-        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], false);
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')], 0, false), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')], 0, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')], 0, false), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')], 0, false);
         assert!((x.hypot(y) - 1.0).abs() < 1e-5);
 
         let custom = build_bindings(&parse_ini_text(
             "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
         ));
-        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], false), (1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')], 0, false), (1.0, 0.0));
+
+        // A mouse button bound to a direction moves the stick like a key.
+        let mouse = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(keyboard_right_stick(&mouse, &[], MB_X1, false), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&mouse, &[], 0, false), (0.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
@@ -5365,10 +5371,10 @@ mod tests {
         assert_eq!(trigger_for_seat(&[], MB_RIGHT, cfg.left_trigger_vk, MB_RIGHT, 0x02, true, &cfg.flight), 1.0);
 
         // I/J/K/L drive the right-stick fallback on foot, but not while claimed by flight keys.
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], false), (0.0, 1.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], true), (0.0, 0.0));
-        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, false), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'I')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'J')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'K')], 0, true), (0.0, 0.0));
+        assert_eq!(keyboard_right_stick(&cfg, &[ks(b'L')], 0, true), (0.0, 0.0));
     }
 }
