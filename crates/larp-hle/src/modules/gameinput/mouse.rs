@@ -3056,6 +3056,13 @@ fn eval_buttons(
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                cfg.right_stick_up,
+                cfg.right_stick_down,
+                cfg.right_stick_left,
+                cfg.right_stick_right,
+            ]
+            .contains(&vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
                     || cfg.radio_vks.contains(&vk)
@@ -4027,6 +4034,11 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
+        // no longer also presses the LB fallback (the weapon wheel).
+        let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
