@@ -1119,27 +1119,33 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// the locks a thread holds while a block's table is rewritten, one per
+/// block (by its number, modulo their count); first binds that took a lock,
+/// and those of them that found another thread holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; 64] = [const { std::sync::Mutex::new(()) }; 64];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The locks this thread holds, a bit each (a block's setter may bind
+    /// another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
-/// one thread at a time in it while the block's byte says its table is not
-/// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
+/// one thread at a time in it for a block while the block's byte says its
+/// table is not written this frame. The first thread rewrites the table and
+/// sets the byte; the others that bind that block wait, find the byte set
+/// and bind the address alone, so no thread rewrites a table that another
+/// already records draws from (`larp_game::hooks::GlobalTables`). A bind
+/// that finds the byte set takes no lock: the byte is set after the last
+/// entry is written. jason-larp: a lock per block (there were one for all):
+/// threads that rewrite the tables of different blocks at a frame's start
+/// do not wait for each other. A bind nested in another (a block's setter
+/// binding another block) waits only for a lock numbered above every one
+/// its thread holds, so no two threads wait for each other; below, it goes
+/// in as it did, unlocked.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1156,13 +1162,25 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    if written {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
+    let stripe = index % GLOBAL_TABLE_LOCKS.len();
+    let mine = GLOBAL_TABLE_HELD.get();
+    // Nested in a bind under this very lock: this thread holds it.
+    if mine & 1 << stripe != 0 {
+        return original(context, block);
+    }
+    let lock = &GLOBAL_TABLE_LOCKS[stripe];
+    let held = match lock.try_lock() {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
+            // Nested under a lock numbered above this one: waiting could
+            // close a circle with a thread that holds this one.
+            if mine != 0 && stripe < 63 - mine.leading_zeros() as usize {
+                return original(context, block);
+            }
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
@@ -1171,13 +1189,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            lock.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(mine | 1 << stripe);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_HELD.set(mine);
     drop(held);
     result
 }
