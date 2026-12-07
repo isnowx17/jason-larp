@@ -1143,9 +1143,12 @@ thread_local! {
 /// entry is written. jason-larp: a lock per block (there were one for all):
 /// threads that rewrite the tables of different blocks at a frame's start
 /// do not wait for each other. A bind nested in another (a block's setter
-/// binding another block) waits only for a lock numbered above every one
-/// its thread holds, so no two threads wait for each other; below, it goes
-/// in as it did, unlocked.
+/// binding another block) waits for a lock numbered above every one its
+/// thread holds as any bind does; for one below, it waits in turns, as
+/// long as [`GLOBAL_TABLE_NESTED_WAIT`] at most, so that two threads each
+/// holding the lock the other wants (two setters binding each other's
+/// block) cannot stop for good: past that it goes in unlocked, as nested
+/// binds did, and says so.
 ///
 /// The title takes no lock here: two threads that find the byte clear both
 /// rewrite the table, and a rewrite first writes the entry of the render
@@ -1159,10 +1162,7 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written {
+    if global_table_written(index) {
         return original(context, block);
     }
     let stripe = index % GLOBAL_TABLE_LOCKS.len();
@@ -1176,11 +1176,6 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         Ok(held) => held,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            // Nested under a lock numbered above this one: waiting could
-            // close a circle with a thread that holds this one.
-            if mine != 0 && stripe < 63 - mine.leading_zeros() as usize {
-                return original(context, block);
-            }
             let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
             if waited.is_power_of_two() {
                 tracing::debug!(
@@ -1189,7 +1184,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            lock.lock().unwrap_or_else(|e| e.into_inner())
+            if mine == 0 || stripe > 63 - mine.leading_zeros() as usize {
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                // Nested under a lock numbered above this one: the thread
+                // that holds this one could be waiting for that.
+                match global_table_wait_nested(lock, index) {
+                    Some(held) => held,
+                    None => return original(context, block),
+                }
+            }
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -1198,6 +1202,53 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     GLOBAL_TABLE_HELD.set(mine);
     drop(held);
     result
+}
+
+/// Whether block `index`'s byte says its table is written this frame.
+fn global_table_written(index: usize) -> bool {
+    index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+        // SAFETY: the title's array of a byte per block, in its image.
+        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0
+}
+
+/// How long a nested bind waits for a block's lock that it may not wait
+/// for in order ([`global_table_bound`]). The thread that holds it is
+/// rewriting that block's table, which takes far less unless it waits for
+/// this thread.
+const GLOBAL_TABLE_NESTED_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Waits in turns for `lock`, which another thread holds while it rewrites
+/// block `index`'s table: the lock, or `None` once the block's byte is set
+/// (the bind binds the written table's address) or after
+/// [`GLOBAL_TABLE_NESTED_WAIT`] (the bind goes in unlocked).
+fn global_table_wait_nested(
+    lock: &'static std::sync::Mutex<()>,
+    index: usize,
+) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let start = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(held) => return Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if global_table_written(index) {
+            return None;
+        }
+        if start.elapsed() > GLOBAL_TABLE_NESTED_WAIT {
+            static GAVE_UP: AtomicUsize = AtomicUsize::new(0);
+            let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    "global tables: a nested bind of block {index} found its lock held for over {} ms and bound \
+                     unlocked ({n} times so far): the table may be read as it is rewritten",
+                    GLOBAL_TABLE_NESTED_WAIT.as_millis()
+                );
+            }
+            return None;
+        }
+        std::thread::yield_now();
+    }
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
