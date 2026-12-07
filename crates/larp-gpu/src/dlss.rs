@@ -835,6 +835,30 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
+/// All model search folders passed to NGX (`CommonInfo::paths`): the DLSS
+/// model folder (`LARP_DLSS_PATH` / `<exe>\dlss`) plus the Streamline folder
+/// (`LARP_STREAMLINE_DIR` / `<exe>\streamline`) where `configure.cmd` places
+/// `nvngx_dlssg.dll` so NGX does not fall back to an older driver DLL.
+fn model_folders() -> Vec<String> {
+    let mut folders = Vec::new();
+    if let Some(m) = model_folder() {
+        folders.push(m);
+    }
+    let streamline = folder_of(std::env::var("LARP_STREAMLINE_DIR").ok()).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("streamline")))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string())
+    });
+    if let Some(s) = streamline
+        && !folders.iter().any(|f| f.eq_ignore_ascii_case(&s))
+    {
+        folders.push(s);
+    }
+    folders
+}
+
 /// The folder a variable of the value `value` names: none where it is not
 /// set, empty or blank.
 fn folder_of(value: Option<String>) -> Option<String> {
@@ -949,11 +973,17 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
-    let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    // The model folders (`LARP_DLSS_PATH` / `dlss\` and `LARP_STREAMLINE_DIR` / `streamline\`),
+    // searched after the program's own folder so NGX finds both `nvngx_dlss.dll` and `nvngx_dlssg.dll`.
+    let folders = model_folders();
+    let model = folders.first().cloned();
+    // Kept for the run: NGX may look in these folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        folders
+            .iter()
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
