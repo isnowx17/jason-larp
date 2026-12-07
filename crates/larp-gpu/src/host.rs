@@ -15298,8 +15298,28 @@ extern "system" fn window_proc(
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
+    // jason-larp: closing our window (its close button, Alt+F4, the
+    // taskbar, a WM_CLOSE from outside) ends the title as closing a window
+    // of its own does ([`on_close`]). Destroyed, the window would only be
+    // made again by the next present, and the title play on.
+    if message == WM_CLOSE
+        && let Some(close) = ON_CLOSE.get()
+    {
+        close();
+        return LRESULT(0);
+    }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// What closing our own window does, in place of destroying it.
+static ON_CLOSE: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what closing the window we make for a title that makes none does
+/// (`larp-hle` suspends the title, then ends the process), on the window's
+/// thread.
+pub fn on_close(close: fn()) {
+    let _ = ON_CLOSE.set(close);
 }
 
 /// For the procedure of a window (the title's, through `larp-hle`, or

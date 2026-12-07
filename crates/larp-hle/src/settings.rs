@@ -643,6 +643,9 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    // jason-larp: closing the window the layer made ends the title, as
+    // closing a window of the title's own does.
+    larp_gpu::on_close(|| crate::modules::lifecycle::end_title("window closed", Box::new(|| {})));
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
