@@ -1470,8 +1470,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let help_font = (BODY_FACE, geo.px(25.0), 400);
     let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
-    // The title and the tabs.
+    // The title, version tag, and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    let ver = concat!("jason-larp v", env!("CARGO_PKG_VERSION"));
+    let ver_font = (HEAD_FACE, geo.px(24.0), 400);
+    let ver_w = c.width(ver, ver_font);
+    c.text(geo.x(1887.0) - ver_w, geo.y(45.0), ver, ver_font, LILAC);
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown

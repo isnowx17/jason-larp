@@ -917,7 +917,12 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let title_text = larp_core::i18n::text("menu.title");
+    let ver_at = 1 + larp_core::i18n::display_width(&title_text) as u16 + 2;
+    let mut title = vec![
+        span(1, title_text, Tone::Heading),
+        span(ver_at, format!("jason-larp v{}", env!("CARGO_PKG_VERSION")), Tone::Dim),
+    ];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
