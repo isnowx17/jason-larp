@@ -60,7 +60,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -402,7 +402,42 @@ pub fn tick_begin() {
         slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
+    ticked_at(frame);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// jason-larp: when the game tick of each of the last frames began (after
+/// the sleep), by the frame's number, for the time from there to the end of
+/// its present ([`line`]): the latency the sleep trades against the rate.
+static TICK_FRAME: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static TICK_AT_US: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static TO_PRESENT_US: AtomicU64 = AtomicU64::new(0);
+static TO_PRESENT_N: AtomicU64 = AtomicU64::new(0);
+static TO_PRESENT_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds since the first call.
+fn now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+fn ticked_at(frame: u64) {
+    let at = (frame % 64) as usize;
+    TICK_AT_US[at].store(now_us(), Relaxed);
+    TICK_FRAME[at].store(frame, Ordering::Release);
+}
+
+/// The present of `frame` ended: the time since its tick began, if a tick
+/// numbered it and its record is still held.
+fn presented(frame: u64) {
+    let at = (frame % 64) as usize;
+    if TICK_FRAME[at].load(Ordering::Acquire) != frame {
+        return;
+    }
+    let us = now_us().saturating_sub(TICK_AT_US[at].load(Relaxed));
+    TO_PRESENT_US.fetch_add(us, Relaxed);
+    TO_PRESENT_N.fetch_add(1, Relaxed);
+    TO_PRESENT_LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -446,6 +481,13 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
+    // jason-larp: the render thread's frame is the render submission
+    // ([`submit_at_render`]).
+    if submit_at_render()
+        && let Some(api) = api()
+    {
+        mark(api, frame.0, Kind::SubmitStart);
+    }
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -464,7 +506,24 @@ pub(crate) fn submit_begin() {
         submitting.current = Some(frame);
         frame.0
     };
-    mark(api, frame, Kind::SubmitStart);
+    if !submit_at_render() {
+        mark(api, frame, Kind::SubmitStart);
+    }
+}
+
+/// jason-larp: whether a frame's render submission begins where the render
+/// thread begins it (its frame token posted), as it does unless
+/// `LARP_REFLEX_SUBMIT_AT=submit` has it begin where the submit thread takes
+/// the frame's first item. The title records a frame on its render thread
+/// and eight others and hands the lists over piece by piece, so the card
+/// works through the frame as it is recorded: begun at the submit thread,
+/// the submission left the recording out of every stage the driver is told
+/// of, and the driver slept before each tick as if the card were behind
+/// (13 ms a tick at the spawn point; 6 ms now, at 10% more frames a second
+/// and 3 ms more from a tick's start to its present).
+fn submit_at_render() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_REFLEX_SUBMIT_AT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("submit")))
 }
 
 /// The title presents: the frame its submission ends and its present
@@ -493,6 +552,7 @@ pub(crate) fn present_end(frame: u64) {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::PresentEnd);
+        presented(frame);
     }
 }
 
@@ -506,8 +566,17 @@ pub(crate) fn line() {
     let sleeps = SLEEPS.swap(0, Relaxed);
     let slept = SLEPT_US.swap(0, Relaxed);
     let longest = LONGEST_US.swap(0, Relaxed);
+    let (to_present, presents, longest_to_present) =
+        (TO_PRESENT_US.swap(0, Relaxed), TO_PRESENT_N.swap(0, Relaxed), TO_PRESENT_LONGEST_US.swap(0, Relaxed));
     if !ACTIVE.load(Relaxed) {
         return;
+    }
+    if presents != 0 {
+        tracing::info!(
+            "  Reflex: a game tick's start to the end of its present {:.1} ms on average, the longest {:.1} ms",
+            to_present as f64 / 1e3 / presents as f64,
+            longest_to_present as f64 / 1e3,
+        );
     }
     if sleeps != 0 {
         tracing::info!(
