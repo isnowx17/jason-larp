@@ -380,7 +380,7 @@ pub(crate) fn add(n: N, by: u64) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
         return;
     }
-    if !(cfg!(feature = "diagnostics") || crate::cardzones::times()) {
+    if !(cfg!(feature = "diagnostics") || crate::cardzones::times() || crate::draw::bind_profile()) {
         return;
     }
     LOCAL.with(|l| {
@@ -475,6 +475,13 @@ fn carry_check_text(_v: &[f64; COUNTS]) -> String {
 pub(crate) fn line(frames: f64) {
     static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
     tracing::debug!("  descriptor tables from the title's fills per frame: {}", text(&since(&SEEN, frames)));
+}
+
+/// jason-larp: after the bind profile's lines (`LARP_BIND_PROFILE=1`), the
+/// counts since the last such report, per second over `secs`.
+pub(crate) fn report_per_second(secs: f64) {
+    static SEEN: Mutex<[u64; COUNTS]> = Mutex::new([0; COUNTS]);
+    tracing::info!("descriptor tables from the title's fills (LARP_BIND_PROFILE), per second: {}", text(&since(&SEEN, secs)));
 }
 
 /// Behind the report of the card's time (`LARP_CARD_TIMES`): the counts

@@ -7472,7 +7472,7 @@ const BIND_UAVS: usize = 5;
 /// Nanoseconds per part of [`State::bind`], then the binds that ran to their end.
 static BIND_NS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
-fn bind_profile() -> bool {
+pub(crate) fn bind_profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_BIND_PROFILE").is_ok_and(|v| v.trim() == "1"))
 }
@@ -7536,6 +7536,7 @@ pub(crate) fn report_bind_profile(secs: f64) {
         ms_s(v[BIND_UAVS]),
         ms_s(v[BIND_OTHER])
     );
+    crate::tablefill::report_per_second(secs);
 }
 
 const TABLE_SEEN: usize = 0;
