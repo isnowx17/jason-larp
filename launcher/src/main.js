@@ -320,7 +320,7 @@ function stop() {
 }
 
 // --- Download Jason Larp ----------------------------------------------------------------------------------
-// The community package (gamingwithhomie/larp's latest Windows NVIDIA FULL zip: larp.exe, the scripts, DLSS,
+// The community package (larpcity/larp's latest Windows NVIDIA FULL zip: larp.exe, the scripts, DLSS,
 // FSR and D3D12's libraries) with jason-larp's latest UPDATE zip over it (its larp.exe and shader
 // replacements), both from GitHub, unpacked into the install folder; then the game's folder is asked for.
 
@@ -385,7 +385,7 @@ async function installLarp(into) {
     setInstall('download', 0);
     fs.mkdirSync(downloads, { recursive: true });
     const [larp, jason] = await Promise.all([
-      latestAsset('gamingwithhomie/larp', /windows(?:-nvidia)?-FULL\.zip$/i),
+      latestAsset('larpcity/larp', /windows(?:-nvidia)?-FULL\.zip$/i),
       latestAsset('isnowx17/jason-larp', /windows-nvidia-UPDATE\.zip$/i),
     ]);
     const total = larp.size + jason.size || 1;
