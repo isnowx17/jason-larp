@@ -84,6 +84,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // jason-larp: its `clzero` loops call thunks of ours, before any of its
+    // code runs; a loop left as it was stays with the exception handler.
+    // SAFETY: just mapped, and no title code has run.
+    if let Err(e) = unsafe { crate::zero_loops::redirect(loaded.base(), &loaded.info) } {
+        tracing::warn!(error = %e, "clzero loops: left to the exception handler");
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
