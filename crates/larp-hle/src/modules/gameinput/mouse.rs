@@ -1957,6 +1957,13 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || [
+                cfg.right_stick_up,
+                cfg.right_stick_down,
+                cfg.right_stick_left,
+                cfg.right_stick_right,
+            ]
+            .contains(&vk)
     };
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
@@ -4039,6 +4046,12 @@ mod tests {
         let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&b);
+        assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
+        assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
     }
 
     #[test]
