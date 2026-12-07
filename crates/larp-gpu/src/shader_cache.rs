@@ -51,7 +51,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// its launcher) and which made every first start after an update translate everything again. The
 /// translator's own sources are in the key already; raise this by hand for a change elsewhere that alters
 /// what a translation is given.
-const CACHE_EPOCH: &str = "jason-larp-1";
+const CACHE_EPOCH: &str = "jason-larp-2";
 
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
