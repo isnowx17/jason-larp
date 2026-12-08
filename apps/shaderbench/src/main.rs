@@ -7,8 +7,9 @@
 //!     <name>=<dxil> [<name>=<dxil> ...] [--ms <ms a block>] [--rounds <n>] [--area <w>x<h>]
 //! ```
 //!
-//! The draw's 2x2 quads are laid side by side over the area (1024x384 unless `--area` says), again and
-//! again, so a draw is the program's work and not the draw's own cost.
+//! A row of the area holds every 2x2 quad of the draw once, in order, and the rows repeat it (as many
+//! pixels as a 1024x384 area unless `--area` says), so a draw is the program's work and not the draw's
+//! own cost; the program reads a quad's records from a table of them that stays in the caches.
 //!
 //! Each version is the program as the shader tools' benchgen.py harness makes it: its inputs read from
 //! the captured pixels, a root signature of the bench's own embedded. The first version is what the
@@ -41,7 +42,7 @@ struct Args {
     block_ms: f64,
     rounds: usize,
     debug: bool,
-    /// The area the quads are laid over: even sides.
+    /// The pixels the area holds about as many of as an area of these sides.
     area: (u32, u32),
 }
 
@@ -194,8 +195,13 @@ fn read_meta(path: &Path) -> Result<Meta> {
             _ => {}
         }
     }
-    if m.null_slot == 0 || m.targets.is_empty() {
-        bail!("{}: no heap or no targets", path.display());
+    if m.null_slot == 0 {
+        bail!("{}: no heap", path.display());
+    }
+    // A program without targets (a depth or alpha test): the harness writes 1 where it keeps the pixel.
+    if m.targets.is_empty() {
+        m.targets = vec![DXGI_FORMAT_R8G8B8A8_UNORM];
+        m.blend = plain_blend();
     }
     Ok(m)
 }
@@ -665,6 +671,85 @@ fn plain_blend() -> D3D12_BLEND_DESC {
     b
 }
 
+/// How a target's pixels differ from the first version's: bits only in the sign of a zero, a NaN on one
+/// side, or numbers apart (the largest gap, in the format's units: 1 for an 8-bit unorm step).
+#[derive(Default)]
+struct Differ {
+    pixels: usize,
+    zero_sign: usize,
+    nan: usize,
+    apart: usize,
+    largest: f64,
+}
+
+fn half(h: u16) -> f64 {
+    let (sign, exp, frac) = (h >> 15, (h >> 10) & 0x1f, h & 0x3ff);
+    let v = match exp {
+        0 => f64::from(frac) * 2f64.powi(-24),
+        0x1f => {
+            if frac == 0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        e => (1.0 + f64::from(frac) / 1024.0) * 2f64.powi(i32::from(e) - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// A pixel's components as numbers, and whether the format is floating point.
+fn components(format: DXGI_FORMAT, px: &[u8]) -> (Vec<f64>, bool) {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R16_FLOAT => {
+            (px.chunks_exact(2).map(|c| half(u16::from_le_bytes([c[0], c[1]]))).collect(), true)
+        }
+        DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32_FLOAT | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R11G11B10_FLOAT => {
+            (px.chunks_exact(4).map(|c| f64::from(f32::from_le_bytes([c[0], c[1], c[2], c[3]]))).collect(), true)
+        }
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            (vec![f64::from(v & 1023) / 4.0, f64::from((v >> 10) & 1023) / 4.0, f64::from((v >> 20) & 1023) / 4.0, f64::from(v >> 30) * 85.0], false)
+        }
+        _ => (px.iter().map(|&b| f64::from(b)).collect(), false),
+    }
+}
+
+fn differ(format: DXGI_FORMAT, out: &[u8], first: &[u8], bpp: usize) -> Differ {
+    let mut d = Differ::default();
+    for (a, b) in out.chunks(bpp).zip(first.chunks(bpp)) {
+        if a == b {
+            continue;
+        }
+        d.pixels += 1;
+        let ((x, float), (y, _)) = (components(format, a), components(format, b));
+        let (mut zero_sign, mut nan, mut gap) = (false, false, 0f64);
+        for (p, q) in x.iter().zip(&y) {
+            if p.to_bits() == q.to_bits() {
+                continue;
+            }
+            if p.is_nan() || q.is_nan() {
+                nan = true;
+            } else if *p == 0.0 && *q == 0.0 {
+                zero_sign = true;
+            } else if float {
+                gap = gap.max(((p - q) / q.abs().max(p.abs()).max(1e-30)).abs());
+            } else {
+                gap = gap.max((p - q).abs());
+            }
+        }
+        if nan {
+            d.nan += 1;
+        } else if gap > 0.0 {
+            d.apart += 1;
+            d.largest = d.largest.max(gap);
+        } else if zero_sign {
+            d.zero_sign += 1;
+        }
+    }
+    d
+}
+
 fn median(v: &mut [f64]) -> f64 {
     v.sort_by(f64::total_cmp);
     if v.is_empty() { 0.0 } else { v[v.len() / 2] }
@@ -704,26 +789,24 @@ fn main() -> Result<()> {
     }
     let full = quads.iter().filter(|q| q.iter().all(Option::is_some)).count();
 
-    // The area: the quads side by side, again and again, at least once each. A record's first dword
-    // says the pixel is shaded; two spare zero rows below, as a root view has no bounds.
-    let (w, mut h) = a.area;
-    let per_row = (w / 2) as usize;
-    h = h.max((quads.len().div_ceil(per_row) * 2) as u32);
-    let laid = per_row * (h / 2) as usize;
-    let mut screen = vec![0u8; w as usize * (h as usize + 2) * stride];
-    let mut shaded = 0usize;
-    for i in 0..laid {
-        let q = &quads[i % quads.len()];
-        let (qx, qy) = (i % per_row, i / per_row);
+    // The area: a row of every quad once (the program reads quad x / 2's records), the rows repeating it.
+    // The table of records: four a quad, a record's first dword saying the pixel is shaded.
+    let quads = &quads[..quads.len().min(8192)];
+    let w = (quads.len() * 2) as u32;
+    let h = ((u64::from(a.area.0) * u64::from(a.area.1) / u64::from(w)) as u32 & !1).clamp(2, 16384);
+    let laid = quads.len() * (h / 2) as usize;
+    let mut screen = vec![0u8; (quads.len() * 4 + 4) * stride];
+    let mut per_row = 0usize;
+    for (i, q) in quads.iter().enumerate() {
         for (k, rec) in q.iter().enumerate() {
             let Some(r) = rec else { continue };
-            let (x, y) = (qx * 2 + (k & 1), qy * 2 + (k >> 1));
-            let at = (y * w as usize + x) * stride;
+            let at = (i * 4 + k) * stride;
             screen[at..at + stride].copy_from_slice(&pixels[r * stride..(r + 1) * stride]);
             screen[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
-            shaded += 1;
+            per_row += 1;
         }
     }
+    let shaded = per_row * (h / 2) as usize;
     println!(
         "{}: {records} pixels in {} quads ({full} whole), {:.1} times over {w}x{h}: {shaded} pixels a draw; {} words read in {} views, {} textures, {} samplers",
         a.hash,
@@ -900,10 +983,17 @@ fn main() -> Result<()> {
         kept.push(r);
     }
 
-    // The pixels' inputs.
-    let screen_buffer = gpu.buffer(screen.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)?;
-    let up = gpu.upload(&screen)?;
-    unsafe { gpu.list.CopyBufferRegion(&screen_buffer, 0, &up, 0, screen.len() as u64) };
+    // The pixels' inputs, a root view too: it spans 2 GiB, so that a version laid out for another table
+    // reads zero past this one instead of stopping the card.
+    let screen_words: BTreeMap<u32, u32> = screen
+        .chunks_exact(4)
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let v = u32::from_le_bytes(c.try_into().unwrap());
+            (v != 0).then_some((i as u32 * 4, v))
+        })
+        .collect();
+    let screen_buffer = memory(&mut gpu, &screen_words, 1 << 31, 0)?;
 
     // The targets and the stencil that keeps the pixels shaded.
     let rtv_heap: ID3D12DescriptorHeap = unsafe {
@@ -1008,7 +1098,7 @@ fn main() -> Result<()> {
     );
 
     let user: Vec<u32> = meta.user.iter().copied().take(a.user as usize).collect();
-    let bench_cb = [w, a.stride, h, 0];
+    let bench_cb = [w, a.stride, h, quads.len() as u32];
     let viewport = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
     let scissor = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
     let bind = |gpu: &Gpu| unsafe {
@@ -1094,14 +1184,22 @@ fn main() -> Result<()> {
         gpu.run().with_context(|| format!("a first draw of version {}", a.versions[v].0))?;
         slowest = slowest.max(read_ms(&gpu, last as usize)?);
     }
-    let warm = ((20.0 / slowest.max(1e-4)).round() as u32).clamp(1, 50);
-    for _ in 0..3 {
+    // The card's clocks settle under load: about 0.4 s of the first version, 25 ms a submission.
+    let warm = ((25.0 / slowest.max(1e-4)).round() as u32).clamp(1, 200);
+    let (mut warmed, mut one) = (0.0, slowest);
+    for _ in 0..200 {
         bind(&gpu);
         block(&gpu, &psos[0], warm, last);
         resolve(&gpu, last, 1);
         gpu.run()?;
+        let t = read_ms(&gpu, last as usize)?;
+        warmed += t;
+        one = t / f64::from(warm);
+        if warmed >= 400.0 {
+            break;
+        }
     }
-    let one = (read_ms(&gpu, last as usize)? / f64::from(warm)).max(1e-4);
+    let one = one.max(1e-4);
     let draws = ((a.block_ms / one).round() as u32).clamp(1, 20000);
     println!("{:.4} ms a draw of the first version; {draws} draws a block, {} rounds", one, a.rounds);
 
@@ -1169,20 +1267,33 @@ fn main() -> Result<()> {
     }
 
     let base = median(&mut times[0].clone());
-    println!("{:<14} {:>12} {:>14} {:>10}   output against {}", "version", "ms a draw", "against first", "spread", a.versions[0].0);
+    println!("{:<14} {:>12} {:>14} {:>10}   output against {}", "version", "ms a draw", "against first", "iqr", a.versions[0].0);
     for (v, (name, _)) in a.versions.iter().enumerate() {
         let mut t = times[v].clone();
         let m = median(&mut t);
-        let spread = (t[t.len() - 1] - t[0]) / m * 100.0;
+        // The middle half of the rounds: what one round to the next varies, without the odd one out.
+        let spread = (t[t.len() * 3 / 4] - t[t.len() / 4]) / m * 100.0;
         let against = if v == 0 { "-".to_owned() } else { format!("{:+.1} %", (m - base) / base * 100.0) };
-        let mut differ = Vec::new();
+        let mut differs = Vec::new();
         for (i, (out, first)) in drawn[v].iter().zip(&drawn[0]).enumerate() {
             let bpp = (out.len() / (w as usize * h as usize)).max(1);
-            let n = out.chunks(bpp).zip(first.chunks(bpp)).filter(|(a, b)| a != b).count();
-            if n > 0 {
-                differ.push(format!("target {i}: {n} pixels"));
+            let d = differ(meta.targets[i], out, first, bpp);
+            if d.pixels > 0 {
+                let mut how = Vec::new();
+                if d.zero_sign > 0 {
+                    how.push(format!("{} a zero's sign", d.zero_sign));
+                }
+                if d.nan > 0 {
+                    how.push(format!("{} NaN", d.nan));
+                }
+                if d.apart > 0 {
+                    let unit = if components(meta.targets[i], &out[..bpp]).1 { "relative" } else { "steps" };
+                    how.push(format!("{} apart (at most {:.3e} {unit})", d.apart, d.largest));
+                }
+                differs.push(format!("target {i}: {} pixels: {}", d.pixels, how.join(", ")));
             }
         }
+        let differ = differs;
         let output = if v == 0 {
             "-".to_owned()
         } else if differ.is_empty() {
