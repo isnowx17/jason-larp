@@ -2154,7 +2154,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 let landed =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
                 if !landed {
-                    detile_failed(job.handle);
+                    detile_failed(job.handle, &job.land);
                 }
                 STAGED.fetch_sub(job.size, Relaxed);
                 job.land.land();
@@ -2242,6 +2242,20 @@ struct Job {
     land: Arc<Land>,
 }
 
+/// The live loaded record's [`Loading`] belonging to the job whose landing
+/// is `land`, and none else: matches both the handle and the exact
+/// `Arc<Land>` identity (`Arc::ptr_eq`). Because `slot.generation` is 16
+/// bits ([`GENERATION_BITS`]) and wraps after 65,535 frees of a slot, a
+/// handle lookup alone can alias a newer occupant of the same slot while a
+/// job waits behind the budget or detiles. Every job keeps its own
+/// `Arc<Land>` alive for its whole run, so no other job's
+/// `Arc::new(Land::fresh())` can share its address while the job lives.
+fn loading_for<'a>(m: &'a mut Mips, handle: u64, land: &Arc<Land>) -> Option<&'a mut Loading> {
+    let r = record(m, handle).ok()?;
+    let l = r.loaded.as_deref_mut()?;
+    l.landing.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, land)).then_some(l)
+}
+
 /// Sends a job to the detile thread (`larp-detile`, started at the first
 /// one), or gives it back (`Err`) where the thread never started or the
 /// send failed: the caller runs it itself, on the placing thread. (The
@@ -2266,7 +2280,7 @@ fn send_detile(job: Job) -> Result<(), Job> {
                 let landed =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_detile(&job))).is_ok();
                 if !landed {
-                    detile_failed(job.handle);
+                    detile_failed(job.handle, &job.land);
                 }
                 STAGED.fetch_sub(job.size, Relaxed);
                 job.land.land();
@@ -2299,10 +2313,12 @@ fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
 /// this gives the staged bytes back and tells the landing.
 fn run_detile(job: &Job) {
     // The handle may be gone already (nothing names it any more:
-    // `field_names` false, or `object_gone`): then nothing is owed it —
-    // not the detile, not its ops. (A hand-out's ops were queued at once
-    // and could land after a free; a job runs later and knows.)
-    let live = with_mips(|m| record(m, job.handle).is_ok());
+    // `field_names` false, or `object_gone`), or its slot may even have
+    // wrapped to a newer record: then nothing is owed this job — not the
+    // detile, not its ops. (A hand-out's ops were queued at once and could
+    // land after a free; a job runs later and checks both handle and
+    // landing identity.)
+    let live = with_mips(|m| loading_for(m, job.handle, &job.land).is_some());
     if !live {
         return;
     }
@@ -2321,7 +2337,7 @@ fn run_detile(job: &Job) {
     }
     let base = d.base;
     let (ops, unsent) = loaded_ops(job.handle, d.upload, base, &job.hosted);
-    publish_detiled(job.handle, ops, unsent);
+    publish_detiled(job.handle, &job.land, ops, unsent);
 }
 
 /// A finished job's publication, on the detile thread or the placing
@@ -2329,75 +2345,66 @@ fn run_detile(job: &Job) {
 /// job with no upload told sent at once, in the same step, so no reader
 /// the landing wakes finds a record with neither `unsent` nor `sent`
 /// (the Shows only tells the registry at its later drain) — and its ops
-/// queued, and only while the same live loaded record is still
+/// queued, and only while the same live loaded record (verified by both
+/// `handle` and `land`'s `Arc` identity via [`loading_for`]) is still
 /// there. The pre-check at [`run_detile`]'s start is a cheap skip; this
-/// is the guarantee: a handle released while its detile ran is owed
-/// nothing (its record can no longer be found), so its ops are dropped —
-/// the upload memory with them — and its staged bytes come back at the
-/// caller's end of the job, as at any other. True when published.
-fn publish_detiled(handle: u64, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
-    with_mips(|m| match record(m, handle) {
-        Ok(r) => match r.loaded.as_mut() {
-            Some(l) => {
-                let no_upload = unsent.is_none();
-                if let Some(u) = unsent {
-                    l.unsent = Some(u);
-                }
-                // The landing is told: no later reader of the record
-                // waits for it (a waiter that took the landing's `Arc`
-                // before is woken by the caller's telling all the same).
-                l.landing = None;
-                // With an upload, the reader goes to the record's
-                // `unsent` from here. Without one — the upload could not
-                // be cut, or no piece of the level set was in the
-                // snapshot — the drain's `sent` is what moves a reader
-                // of [`level_image`] to the card, and the Shows only
-                // drains at a later submission: a reader woken by the
-                // landing's telling would, before then, find nothing to
-                // wait for and no upload to read. So a job with no
-                // upload is told sent in the same step its landing goes:
-                // from this moment the record always says one of the
-                // two things a reader acts on (`unsent`, or `sent`), and
-                // the undrained stretch is never observable. What such
-                // a texture on the card holds is what a NO_UPLOAD
-                // hand-out's holds — the defined result of a detile
-                // whose upload could not be made. The drain's later
-                // `sent` says the same twice.
-                if no_upload {
-                    l.sent = true;
-                }
-                // The Shows is always among the ops (with no upload
-                // too): at the drain it tells the registry
-                // (`texevents::handle_sent`) and remakes the showing
-                // slots — there its `sent` is a second telling of what
-                // the record was already told above.
-                queue(ops);
-                true
-            }
-            // Not a loaded record (a handle's kind never changes; this
-            // cannot happen): nothing is owed it.
-            None => false,
-        },
-        // The handle is gone: nothing is owed it.
-        Err(_) => false,
+/// is the guarantee: a handle released while its detile ran — even if its
+/// 16-bit slot generation wrapped and was reused — is owed nothing, so its
+/// ops are dropped (the upload memory with them) and its staged bytes come
+/// back at the caller's end of the job, as at any other. True when
+/// published.
+fn publish_detiled(handle: u64, land: &Arc<Land>, ops: Vec<Op>, unsent: Option<Unsent>) -> bool {
+    with_mips(|m| {
+        let Some(l) = loading_for(m, handle, land) else {
+            return false;
+        };
+        let no_upload = unsent.is_none();
+        if let Some(u) = unsent {
+            l.unsent = Some(u);
+        }
+        // The landing is told: no later reader of the record waits for it
+        // (a waiter that took the landing's `Arc` before is woken by the
+        // caller's telling all the same).
+        l.landing = None;
+        // With an upload, the reader goes to the record's `unsent` from
+        // here. Without one — the upload could not be cut, or no piece of
+        // the level set was in the snapshot — the drain's `sent` is what
+        // moves a reader of [`level_image`] to the card, and the Shows
+        // only drains at a later submission: a reader woken by the
+        // landing's telling would, before then, find nothing to wait for
+        // and no upload to read. So a job with no upload is told sent in
+        // the same step its landing goes: from this moment the record
+        // always says one of the two things a reader acts on (`unsent`, or
+        // `sent`), and the undrained stretch is never observable. What
+        // such a texture on the card holds is what a NO_UPLOAD hand-out's
+        // holds — the defined result of a detile whose upload could not be
+        // made. The drain's later `sent` says the same twice.
+        if no_upload {
+            l.sent = true;
+        }
+        // The Shows is always among the ops (with no upload too): at the
+        // drain it tells the registry (`texevents::handle_sent`) and
+        // remakes the showing slots — there its `sent` is a second telling
+        // of what the record was already told above.
+        queue(ops);
+        true
     })
 }
 
 /// A job was lost to a panic (the detile thread's `catch_unwind`, or the
-/// placing thread's own fallback): its record — if it still lives — must
-/// stop sending readers to wait, and must say what they read instead.
-/// Its landing goes and, its `unsent` never having been published (the
-/// publication and the landing's going are one step under the lock), it
-/// counts as sent with no upload: [`level_image`]'s readers take the
-/// handle's texture on the card from then on, which holds what a
-/// NO_UPLOAD hand-out's holds — the defined result of a detile that did
-/// not land, the same class as an upload that cannot be made, and never
-/// a wait.
-fn detile_failed(handle: u64) {
+/// placing thread's own fallback): its own record — verified by both
+/// `handle` and `land`'s `Arc` identity via [`loading_for`] so a recycled
+/// slot is never touched — must stop sending readers to wait, and must say
+/// what they read instead. Its landing goes and, its `unsent` never having
+/// been published (the publication and the landing's going are one step
+/// under the lock), it counts as sent with no upload: [`level_image`]'s
+/// readers take the handle's texture on the card from then on, which holds
+/// what a NO_UPLOAD hand-out's holds — the defined result of a detile that
+/// did not land, the same class as an upload that cannot be made, and
+/// never a wait.
+fn detile_failed(handle: u64, land: &Arc<Land>) {
     with_mips(|m| {
-        if let Ok(r) = record(m, handle)
-            && let Some(l) = r.loaded.as_mut()
-        {
+        if let Some(l) = loading_for(m, handle, land) {
             l.landing = None;
             if l.unsent.is_none() {
                 l.sent = true;
@@ -2428,8 +2435,8 @@ fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hos
 #[cfg(test)]
 mod loaded_detile_tests {
     use super::{
-        detile_failed, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land, STAGED,
-        STAGED_BUDGET_MAX,
+        detile_failed, loading_for, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land,
+        STAGED, STAGED_BUDGET_MAX,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
@@ -2517,12 +2524,10 @@ mod loaded_detile_tests {
     /// must not collide on it.
     static NEXT: AtomicU64 = AtomicU64::new(0xE000_0000);
 
-    /// A synthetic loaded record, in the map: its handle (never
-    /// [`super::HANDLE`]). The caller releases it with
-    /// [`super::field_names`] `false` when done.
-    fn a_loaded_record(landing: Option<Arc<Land>>) -> u64 {
+    /// A synthetic loaded record, before insertion.
+    fn make_loaded_record(landing: Option<Arc<Land>>) -> super::Record {
         let desc = [7u32; 14];
-        let record = super::Record {
+        super::Record {
             range: super::Range {
                 kind: super::Kind::Whole,
                 texinfo: NEXT.fetch_add(1 << 20, Relaxed) as usize,
@@ -2553,7 +2558,14 @@ mod loaded_detile_tests {
                 sent: false,
                 landing,
             })),
-        };
+        }
+    }
+
+    /// A synthetic loaded record, in the map: its handle (never
+    /// [`super::HANDLE`]). The caller releases it with
+    /// [`super::field_names`] `false` when done.
+    fn a_loaded_record(landing: Option<Arc<Land>>) -> u64 {
+        let record = make_loaded_record(landing);
         let handle = super::with_mips(|m| super::insert(m, record));
         assert_ne!(handle, super::HANDLE, "the synthetic record is in");
         handle
@@ -2578,7 +2590,7 @@ mod loaded_detile_tests {
         // once), then the failure the loop's catch raises, and the
         // telling after it.
         std::thread::sleep(Duration::from_millis(50));
-        detile_failed(handle);
+        detile_failed(handle, &land);
         land.land();
         waiter.join().expect("a woken waiter");
         let seen = super::with_mips(|m| {
@@ -2611,7 +2623,7 @@ mod loaded_detile_tests {
         // at once), then the publication of a job whose detile made no
         // upload, and the telling after it — no drain in between.
         std::thread::sleep(Duration::from_millis(50));
-        assert!(publish_detiled(handle, Vec::new(), None), "published while it lives");
+        assert!(publish_detiled(handle, &land, Vec::new(), None), "published while it lives");
         land.land();
         waiter.join().expect("a woken waiter");
         let seen = super::with_mips(|m| {
@@ -2627,10 +2639,97 @@ mod loaded_detile_tests {
     /// publication finds no loaded record and drops the job's ops.
     #[test]
     fn a_gone_handle_is_owed_no_publication() {
-        let handle = a_loaded_record(Some(Arc::new(Land::fresh())));
-        assert!(publish_detiled(handle, Vec::new(), None), "published while it lives");
-        super::field_names(handle, false);
-        assert!(!publish_detiled(handle, Vec::new(), None), "a gone handle is owed nothing");
+        let live_land = Arc::new(Land::fresh());
+        let live = a_loaded_record(Some(live_land.clone()));
+        assert!(publish_detiled(live, &live_land, Vec::new(), None), "published while it lives");
+        super::field_names(live, false);
+
+        // A second record freed while its job's landing is still pending.
+        let gone_land = Arc::new(Land::fresh());
+        let gone = a_loaded_record(Some(gone_land.clone()));
+        super::field_names(gone, false);
+        assert!(!publish_detiled(gone, &gone_land, Vec::new(), None), "a gone handle is owed nothing");
+    }
+
+    /// When a handle is freed while its job is still queued and its slot
+    /// wraps all 65,535 16-bit generations back to the exact same handle
+    /// value for a new record, the queued job's `Arc<Land>` identity does
+    /// not match the new occupant: its pre-check, publication, and failure
+    /// paths all reject the aliased handle and leave the new record intact.
+    #[test]
+    fn a_wrapped_slot_is_not_aliased_by_a_queued_job() {
+        let old_land = Arc::new(Land::fresh());
+        let old_handle = a_loaded_record(Some(old_land.clone()));
+        let (index, old_gen) = super::parts(old_handle).expect("a valid handle");
+
+        // Free the old handle, wrap the slot's 16-bit generation all the
+        // way back to `old_gen` using `free`'s exact wrap arithmetic, and
+        // install a brand-new deferred record in the same slot so its
+        // handle aliases `old_handle`.
+        let new_land = Arc::new(Land::fresh());
+        let aliased = super::with_mips(|m| {
+            super::free(m, old_handle);
+            let slot = &mut m.slots[index as usize];
+            for _ in 0..u16::MAX - 1 {
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+            }
+            assert_eq!(slot.generation, old_gen, "16-bit generation wrapped back to the old value");
+            assert_eq!(m.free.pop_back(), Some(index), "reclaimed the exact slot just freed");
+            slot.record = Some(make_loaded_record(Some(new_land.clone())));
+            super::handle_of(index, slot.generation)
+        });
+        assert_eq!(aliased, old_handle, "new record took the exact wrapped handle");
+
+        // Stale job is rejected at pre-check, publish, and failure — the
+        // new occupant's pending landing and state stay untouched.
+        assert!(
+            super::with_mips(|m| loading_for(m, old_handle, &old_land).is_none()),
+            "pre-check rejects the aliased slot"
+        );
+        assert!(
+            !publish_detiled(old_handle, &old_land, Vec::new(), None),
+            "stale publish must not touch the new occupant"
+        );
+        detile_failed(old_handle, &old_land);
+        let after_stale = super::with_mips(|m| {
+            let r = super::record(m, aliased).expect("the new record still lives");
+            let l = r.loaded.as_ref().expect("the new loaded record");
+            (l.landing.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &new_land)), l.sent, l.unsent.is_some())
+        });
+        assert_eq!(after_stale, (true, false, false), "new occupant is untouched by stale publish/failure");
+
+        // The new occupant's own job publishes cleanly.
+        assert!(publish_detiled(aliased, &new_land, Vec::new(), None), "new occupant's own job publishes");
+        let after_own = super::with_mips(|m| {
+            let r = super::record(m, aliased).expect("the new record still lives");
+            let l = r.loaded.as_ref().expect("the new loaded record");
+            (l.landing.is_some(), l.sent, l.unsent.is_some())
+        });
+        assert_eq!(after_own, (false, true, false), "new occupant landed with its own job");
+
+        // Also guard an aliased record with no pending landing (inline
+        // detile, `sent == false`): the stale job must not mark it sent.
+        let inline_aliased = super::with_mips(|m| {
+            super::free(m, aliased);
+            let slot = &mut m.slots[index as usize];
+            for _ in 0..u16::MAX - 1 {
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+            }
+            assert_eq!(slot.generation, old_gen);
+            assert_eq!(m.free.pop_back(), Some(index));
+            slot.record = Some(make_loaded_record(None));
+            super::handle_of(index, slot.generation)
+        });
+        assert_eq!(inline_aliased, old_handle);
+        assert!(super::with_mips(|m| loading_for(m, old_handle, &old_land).is_none()));
+        assert!(!publish_detiled(old_handle, &old_land, Vec::new(), None));
+        detile_failed(old_handle, &old_land);
+        let inline_sent = super::with_mips(|m| {
+            super::record(m, inline_aliased).expect("inline record").loaded.as_ref().expect("loaded").sent
+        });
+        assert!(!inline_sent, "stale job must not mark an inline occupant sent");
+
+        super::field_names(inline_aliased, false);
     }
 
     /// The cap's arithmetic: an eighth of the least the probes measured,
