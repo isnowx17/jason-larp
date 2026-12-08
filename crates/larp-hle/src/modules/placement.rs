@@ -34,7 +34,8 @@
 //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
 //!   video library's, for its own threads: one console processor) is not
 //!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
+//!   off those cores, or put it on one processor of them. The call answers
+//!   with the mask the thread has, as the host's would.
 //!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
@@ -378,26 +379,40 @@ fn apart_of(better: u64, fast: u64) -> Option<u64> {
 /// Whose a bound thread is.
 #[derive(Clone, Copy)]
 enum Side {
+    /// A thread that runs title code.
     Title,
+    /// A thread of the layer's that does a frame's work.
     Layer,
+    /// A thread of the title's from the first list it records: bound as
+    /// [`Side::Title`] before, bound again here.
+    Recording,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Where a side's threads run, with `places` as [`places`] gives them (the
+/// better cores, and the other cores where the title's threads that record
+/// no lists are kept apart): only those threads on the other cores.
+fn mask_of(side: Side, (better, apart): (usize, Option<usize>)) -> usize {
+    match side {
+        Side::Title => apart.unwrap_or(better),
+        Side::Layer | Side::Recording => better,
+    }
+}
 
-/// Binds `thread` where its side's threads run, if threads are bound: the
-/// layer's to [`bound_to`]'s processors; the title's to [`apart`]'s where
-/// there are such (one that records lists comes back, [`recording_thread`]).
+/// Of [`BOUND_THREADS`], the binds the host refused; the ones before it are
+/// by [`Side`].
+const REFUSED: usize = 3;
+
+/// Binds so far: of the title's threads, of the layer's frame threads, of
+/// the title's threads again as each recorded its first list; and binds the
+/// host refused.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Binds `thread` where its side's threads run ([`mask_of`]), if threads are
+/// bound.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    let mask = match side {
-        Side::Title => apart().unwrap_or(mask),
-        Side::Layer => mask,
-    };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+    let Some(places) = places() else { return };
+    if !place(thread, mask_of(side, places)) {
+        if BOUND_THREADS[REFUSED].fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 error = %std::io::Error::last_os_error(),
                 "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
@@ -406,6 +421,21 @@ fn bind(thread: *mut c_void, side: Side) {
         return;
     }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+}
+
+/// Has the host run `thread` on `mask`'s processors; whether it did.
+fn place(thread: *mut c_void, mask: usize) -> bool {
+    host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask) != 0
+}
+
+/// The processors the host runs `thread` on, which is what the host's
+/// `SetThreadAffinityMask` answers with (threads are bound on a host of one
+/// processor group only, [`classed_cores`]). 0 where the host would not say,
+/// its error left for the caller as that call's would be.
+fn held(thread: *mut c_void) -> usize {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut has = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+    if get(thread, &mut has) == 0 { 0 } else { has.mask }
 }
 
 fn current_thread() -> *mut c_void {
@@ -428,25 +458,27 @@ fn frame_thread() {
 /// (`larp_gpu::on_recording_thread`): it runs on the better cores from here
 /// ([`apart`]).
 fn recording_thread() {
-    bind(current_thread(), Side::Layer);
+    bind(current_thread(), Side::Recording);
 }
 
-/// The report's line, when threads were bound since the last one.
+/// The report's line, when threads were bound since the last one. (Where
+/// each kind runs is in the line at the start, [`chosen`].)
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let now: [u64; 4] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
-        now[0],
-        now[1],
-        now[2]
+        "thread placement: bound so far: {} title threads, {} of the title's threads again to the better cores \
+         as each recorded its first list, {} of the layer's frame threads; {} binds refused",
+        now[Side::Title as usize],
+        now[Side::Recording as usize],
+        now[Side::Layer as usize],
+        now[REFUSED]
     );
 }
 
@@ -479,23 +511,31 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: where threads are bound
+/// ([`Mode::Fast`], [`Mode::Together`]) not passed on (the module's text;
+/// [`not_passed_on`]); otherwise the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
-            bound
-        }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+    if bound_to().is_none() {
+        return host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask);
     }
+    not_passed_on(thread, mask)
+}
+
+/// [`SetThreadAffinityMask`] where threads are bound: the thread stays where
+/// it is, and the answer is the mask it has, as the host's call would have
+/// told it ([`held`]): the better cores' for a recording thread, the other
+/// cores' for a thread of the title's kept apart from them ([`apart`]). A
+/// caller that keeps the answer and gives it back later puts the thread
+/// where it was.
+fn not_passed_on(thread: *mut c_void, mask: usize) -> usize {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::debug!(
+            asked = listed(mask as u64),
+            "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+        )
+    });
+    held(thread)
 }
 
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
@@ -626,7 +666,10 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_of, largest_cache_mask, parse_mode};
+    use super::{
+        CONSOLE_PROCESSORS, Mode, Side, apart_of, current_thread, held, largest_cache_mask, mask_of, not_passed_on,
+        parse_mode, place,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -674,6 +717,59 @@ mod tests {
         assert_eq!(apart_of(0xffff, 0xffff | 0x00ff_0000), None);
         // No better processors: nothing to keep apart from.
         assert_eq!(apart_of(0, 0xffff), None);
+    }
+
+    #[test]
+    fn only_the_titles_threads_that_record_no_lists_run_on_the_other_cores() {
+        let (better, others) = (0xffff, 0xffff_0000);
+        // Kept apart: a job thread on the other die, a recording thread and
+        // the layer's frame threads on the better one.
+        let apart = (better, Some(others));
+        assert_eq!(mask_of(Side::Title, apart), others);
+        assert_eq!(mask_of(Side::Recording, apart), better);
+        assert_eq!(mask_of(Side::Layer, apart), better);
+        // Together, or a host with no such other cores: all on the better.
+        for side in [Side::Title, Side::Recording, Side::Layer] {
+            assert_eq!(mask_of(side, (better, None)), better);
+        }
+    }
+
+    #[test]
+    fn a_mask_not_passed_on_is_answered_with_the_one_the_thread_has() {
+        // On a thread of its own: its mask ends with it.
+        std::thread::spawn(|| {
+            let me = current_thread();
+            let all = held(me);
+            assert_ne!(all, 0, "the host says what the thread runs on");
+            // The process's lowest processor stands for the better cores and
+            // the rest for the other cores (one processor: both the same).
+            let lowest = all & all.wrapping_neg();
+            let (better, others) = if all == lowest { (all, all) } else { (lowest, all & !lowest) };
+            let places = (better, Some(others));
+            // What the title asks for, which is dropped: one processor.
+            let asked = lowest;
+
+            // A job thread, bound apart: the answer is the other cores, not
+            // the better ones, and the thread has not moved.
+            assert!(place(me, mask_of(Side::Title, places)));
+            assert_eq!(not_passed_on(me, asked), others);
+            assert_eq!(held(me), others);
+
+            // The same thread once it records: back on the better cores,
+            // and the answer follows it.
+            assert!(place(me, mask_of(Side::Recording, places)));
+            assert_eq!(not_passed_on(me, asked), better);
+            assert_eq!(held(me), better);
+
+            // Given back, an answer puts the thread where it was.
+            assert!(place(me, others));
+            let kept = not_passed_on(me, asked);
+            assert!(place(me, better));
+            assert!(place(me, kept));
+            assert_eq!(held(me), others);
+        })
+        .join()
+        .expect("the thread ran");
     }
 
     #[test]
