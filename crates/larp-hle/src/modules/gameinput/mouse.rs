@@ -1957,6 +1957,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
+            || cfg.left_trigger_vk == vk
+            || cfg.right_trigger_vk == vk
             || [
                 cfg.right_stick_up,
                 cfg.right_stick_down,
@@ -4052,6 +4054,9 @@ mod tests {
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert_eq!(keys_of(&bound, C::RightStickLeft), vec![0x05]);
         assert!(keys_of(&bound, C::RightShoulder).contains(&0x06));
+        // `rt = Mouse4`: the trigger claims Mouse4, so the LB prompt drops it too.
+        let b = build_bindings(&parse_ini_text("rt = Mouse4\n"));
+        assert!(!keys_of(&bound_keys_of(&b), C::LeftShoulder).contains(&0x05));
     }
 
     #[test]
