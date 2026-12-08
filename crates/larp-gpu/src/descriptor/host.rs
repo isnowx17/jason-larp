@@ -155,6 +155,21 @@ fn set_bits(words: &[std::sync::atomic::AtomicU64], from: u32) -> impl Iterator<
     })
 }
 
+/// Takes the pending indices once per word. A mark ordered after a word's
+/// swap stays pending for the next drain, including a new mark of a bit
+/// that this drain just took. As with the old set, repeated marks coalesce.
+fn drain_bits(words: &[std::sync::atomic::AtomicU64]) -> Vec<u32> {
+    let mut slots = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        let mut bits = w.swap(0, std::sync::atomic::Ordering::Relaxed);
+        while bits != 0 {
+            slots.push(i as u32 * 64 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+    slots
+}
+
 /// The first run of `n` free slots (clear bits) of `taken` in `[from, to)`,
 /// by whole words where they are all taken or all free.
 fn free_run(taken: &[u64], n: usize, from: usize, to: usize) -> Option<usize> {
@@ -1383,15 +1398,7 @@ impl HostHeap {
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
-        let mut slots = Vec::new();
-        for (i, w) in self.changed.iter().enumerate() {
-            let mut bits = w.swap(0, std::sync::atomic::Ordering::Relaxed);
-            while bits != 0 {
-                slots.push(i as u32 * 64 + bits.trailing_zeros());
-                bits &= bits - 1;
-            }
-        }
-        slots
+        drain_bits(&self.changed)
     }
 
     /// Whether title slot `index` is among those the next
@@ -4354,6 +4361,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffer_bits_enumerate_boundaries_and_drain_repeated_marks() {
+        use std::sync::atomic::AtomicU64;
+        let words: Vec<_> = (0..3).map(|_| AtomicU64::new(0)).collect();
+        let indices = [0, 1, 62, 63, 64, 65, 127, 128, 191];
+        for index in indices {
+            assert!(!bit_on(&words, index));
+            assert!(bit_on(&words, index));
+        }
+        for from in [0, 1, 2, 62, 63, 64, 65, 66, 127, 128, 129, 191, 192, u32::MAX] {
+            let expected: Vec<_> = indices.into_iter().filter(|&i| i >= from).collect();
+            assert_eq!(set_bits(&words, from).collect::<Vec<_>>(), expected, "from {from}");
+        }
+        assert_eq!(drain_bits(&words), indices);
+        assert!(drain_bits(&words).is_empty());
+        assert!(set_bits(&words, 0).next().is_none());
+        // A later mark of a just-drained bit belongs to the next pass.
+        assert!(!bit_on(&words, 63));
+        assert!(!bit_on(&words, 64));
+        assert_eq!(drain_bits(&words), [63, 64]);
+        assert!(drain_bits(&[]).is_empty());
+    }
+
+    #[test]
+    fn concurrent_buffer_marks_survive_word_drains() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Release}};
+        const WRITERS: usize = 8;
+        const MARKS: usize = 4_000;
+        let words: Vec<_> = (0..(WRITERS * MARKS).div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+        let start = Barrier::new(WRITERS + 1);
+        let done = AtomicUsize::new(0);
+        let mut observed = vec![0u32; WRITERS * MARKS];
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (words, start, done) = (&words, &start, &done);
+                scope.spawn(move || {
+                    start.wait();
+                    for mark in 0..MARKS {
+                        // Neighboring bits of the same words, each marked
+                        // once so intentional coalescing cannot hide loss.
+                        bit_on(words, (mark * WRITERS + writer) as u32);
+                    }
+                    done.fetch_add(1, Release);
+                });
+            }
+            start.wait();
+            while done.load(Acquire) != WRITERS {
+                for index in drain_bits(&words) {
+                    observed[index as usize] += 1;
+                }
+                std::thread::yield_now();
+            }
+        });
+        for index in drain_bits(&words) {
+            observed[index as usize] += 1;
+        }
+        for (index, count) in observed.into_iter().enumerate() {
+            assert_eq!(count, 1, "mark of slot {index} lost or drained twice");
+        }
+        assert!(drain_bits(&words).is_empty());
+    }
+
+    #[test]
+    fn give_back_crosses_words_without_releasing_padding_or_free_resources() {
+        const SIZE: usize = 131;
+        const BASE: u32 = 7;
+        let mut taken = vec![!0u64; SIZE.div_ceil(64)];
+        set_run(&mut taken, 64, 1, false);
+        let next = Mutex::new((0, taken));
+        let kept: Vec<_> = (0..BASE as usize + 192).map(|i| Mutex::new(Some(i))).collect();
+        let mut count = 0;
+        let old = give_back(&next, &kept, BASE, SIZE as u32, 63, u32::MAX, |given| count = given);
+        let expected: Vec<_> = (63..SIZE).filter(|&i| i != 64).map(|i| BASE as usize + i).collect();
+        assert_eq!(old, expected);
+        assert_eq!(count as usize, expected.len());
+        for (i, slot) in kept.iter().enumerate() {
+            assert_eq!(*slot.lock().unwrap(), (!expected.contains(&i)).then_some(i), "slot {i}");
+        }
+        let guard = next.lock().unwrap();
+        for i in 0..192 {
+            assert_eq!(guard.1[i >> 6] & (1 << (i & 63)) != 0, i < 63 || i >= SIZE, "bit {i}");
+        }
+        drop(guard);
+        // Empty and repeated returns preserve accounting and resources.
+        assert!(give_back(&next, &kept, BASE, SIZE as u32, 63, u32::MAX, |n| assert_eq!(n, 0)).is_empty());
+        assert!(give_back(&next, &kept, BASE, SIZE as u32, SIZE as u32, 0, |n| assert_eq!(n, 0)).is_empty());
+    }
+
+    #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {
         // The world-entry view of our logs and #2297: raw, 0 elements, well
         // inside its 182452224-byte host copy.
@@ -5271,8 +5367,8 @@ mod tests {
             // Take the slot as soon as it reads free, and keep a new resource.
             loop {
                 let mut guard = next.lock().unwrap();
-                if guard.1[0] & 1 == 0 {
-                    guard.1[0] |= 1;
+                let (cursor, taken) = &mut *guard;
+                if take_run(taken, cursor, 1, 1).is_some() {
                     break;
                 }
                 drop(guard);
@@ -5392,6 +5488,30 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn free_run_exhausts_small_windows_across_word_boundaries() {
+        for offset in [0, 60, 63, 127] {
+            for pattern in 0..256u64 {
+                let mut taken = vec![!0u64; 3];
+                for bit in 0..8 {
+                    set_run(&mut taken, offset + bit, 1, pattern & (1 << bit) != 0);
+                }
+                let slots = by_slot(&taken, 192);
+                for from in offset..=offset + 8 {
+                    for to in from..=offset + 8 {
+                        for n in 1..=9 {
+                            assert_eq!(
+                                free_run(&taken, n, from, to),
+                                free_run_by_slot(&slots, n, from, to),
+                                "pattern {pattern:#x}, {n} slots in {from}..{to}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Patterns of `size` slots as bit words: all free, all taken, the
@@ -5542,7 +5662,7 @@ mod tests {
     #[test]
     fn the_ring_takes_the_runs_the_ring_of_slots_took() {
         let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
-        for size in [64usize, 100, 128, 131, 300, 1024] {
+        for size in [1usize, 2, 63, 64, 65, 100, 128, 131, 300, 1024] {
             let mut slots = RingBySlot { taken: vec![false; size], next: 0 };
             let (mut taken, mut next) = (vec![0u64; size.div_ceil(64)], 0u32);
             let mut held: Vec<(usize, usize)> = Vec::new();
