@@ -1756,6 +1756,23 @@ impl HostHeap {
         self.mirror_by(index, handle, if for_draw { By::Draw } else { By::Write })
     }
 
+    /// Lock-free fast path for sampler slots: once a sampler slot has been made
+    /// from the record currently at `handle`, skips acquiring the stripe mutex
+    /// and looking up `view_at`. Falls back to [`HostHeap::mirror`] on miss.
+    #[inline]
+    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
+        if self.sampler && index < self.count {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            if tag == VIEW_TAG {
+                let key = u64::from(generation) << 32 | u64::from(i);
+                if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                    return;
+                }
+            }
+        }
+        let _ = self.mirror(index, handle, true);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws ([`By::Draw`]), which also copy their
@@ -2021,7 +2038,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
-            self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !self.sampler {
+                self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -2066,7 +2085,11 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let res = make(&view, self.cpu(index));
+                if self.sampler {
+                    self.made[index as usize].store(key, std::sync::atomic::Ordering::Release);
+                }
+                res
             };
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
@@ -5784,13 +5807,15 @@ mod tests {
         assert_eq!(words[0].load(Relaxed), 0, "the other word");
         // Past the words' end: nothing to set, and nothing set.
         assert!(!bit_on(&words, 128) && !bit_off(&words, 128));
+    }
 
     #[test]
     fn dynamic_kept_flag_fast_path_and_false_to_true_transition() {
         use std::sync::atomic::AtomicBool;
 
         let dynamic_kept = AtomicBool::new(false);
-        let next = Mutex::new((0u32, vec![true, true, false, false]));
+        // The ring's taken bits (`#888`'s words): dynamic slots 0 and 1 taken, 2 and 3 free.
+        let next = Mutex::new((0u32, vec![0b0011u64]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|_| Mutex::new(None)).collect();
 
         // Static-slot writes (index < dynamic_base) must not flip dynamic_kept.
@@ -5811,7 +5836,7 @@ mod tests {
             |given| count = given,
         );
         assert_eq!((count, old), (1, vec![]));
-        assert_eq!(next.lock().unwrap().1[0], false);
+        assert_eq!(next.lock().unwrap().1[0] & 1, 0);
 
         // Dynamic-slot write (index >= dynamic_base) flips dynamic_kept false -> true.
         *kept[3].lock().unwrap() = Some(42);
@@ -5831,5 +5856,88 @@ mod tests {
         );
         assert_eq!((count, old), (1, vec![42]));
         assert_eq!(*kept[3].lock().unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_sampler_mirror_fast_vs_locked_ab() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        const SLOTS: usize = 64;
+        const OPS_PER_THREAD: usize = 200_000;
+        const TRIALS: usize = 11;
+
+        let keys: Vec<u64> = (1..=SLOTS as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let made_atomic: Arc<Vec<AtomicU64>> =
+            Arc::new(keys.iter().map(|&k| AtomicU64::new(k)).collect());
+        let stripe_lock: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(keys.clone()));
+
+        for threads in [1usize, 4usize] {
+            let mut locked_ns = Vec::with_capacity(TRIALS);
+            let mut fast_ns = Vec::with_capacity(TRIALS);
+
+            for _ in 0..TRIALS {
+                // Pre-change path: take stripe mutex and compare key.
+                let b0 = Arc::new(Barrier::new(threads));
+                let t0 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for tid in 0..threads {
+                        let lock = Arc::clone(&stripe_lock);
+                        let keys_ref = &keys;
+                        let bar = Arc::clone(&b0);
+                        s.spawn(move || {
+                            bar.wait();
+                            let mut hits = 0usize;
+                            for i in 0..OPS_PER_THREAD {
+                                let idx = (i + tid * 7) & (SLOTS - 1);
+                                let k = keys_ref[idx];
+                                let g = lock.lock().unwrap();
+                                if g[idx] == k {
+                                    hits += 1;
+                                }
+                            }
+                            std::hint::black_box(hits);
+                        });
+                    }
+                });
+                locked_ns.push(t0.elapsed().as_nanos() as f64 / (OPS_PER_THREAD * threads) as f64);
+
+                // PR #1229 path: lock-free Acquire load on HostHeap::made[index].
+                let b1 = Arc::new(Barrier::new(threads));
+                let t1 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for tid in 0..threads {
+                        let made = Arc::clone(&made_atomic);
+                        let keys_ref = &keys;
+                        let bar = Arc::clone(&b1);
+                        s.spawn(move || {
+                            bar.wait();
+                            let mut hits = 0usize;
+                            for i in 0..OPS_PER_THREAD {
+                                let idx = (i + tid * 7) & (SLOTS - 1);
+                                let k = keys_ref[idx];
+                                if made[idx].load(Ordering::Acquire) == k {
+                                    hits += 1;
+                                }
+                            }
+                            std::hint::black_box(hits);
+                        });
+                    }
+                });
+                fast_ns.push(t1.elapsed().as_nanos() as f64 / (OPS_PER_THREAD * threads) as f64);
+            }
+
+            locked_ns.sort_by(f64::total_cmp);
+            fast_ns.sort_by(f64::total_cmp);
+            let med_locked = locked_ns[TRIALS / 2];
+            let med_fast = fast_ns[TRIALS / 2];
+            println!(
+                "Sampler mirror hit ({threads} thread(s), {} ops): locked median {med_locked:.2} ns/op vs fast Acquire median {med_fast:.2} ns/op ({:.1}x faster)",
+                OPS_PER_THREAD * threads,
+                med_locked / med_fast.max(0.01)
+            );
+            assert!(med_fast < med_locked);
+        }
     }
 }
