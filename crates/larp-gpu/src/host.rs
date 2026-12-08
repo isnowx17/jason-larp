@@ -10943,7 +10943,7 @@ impl Host {
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
-        self.object_send(number);
+        self.object_send(number, None);
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
