@@ -521,7 +521,11 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = if (cfg!(feature = "diagnostics") && larp_shader::emit::loop_report()) || crate::bench::capture_on() {
+            2
+        } else {
+            1
+        };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -586,6 +590,7 @@ impl HostHeap {
             crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
+            crate::bench::show(&h, dynamic_base);
         }
         Some(h)
     }
@@ -1614,6 +1619,11 @@ impl HostHeap {
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
+    }
+
+    /// The resource slot `index` holds, if any (`crate::bench`'s capture).
+    pub(crate) fn kept_resource(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -3559,12 +3569,14 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::bench::sampler_made(at.ptr, &desc);
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
+            crate::bench::sampler_made(at.ptr, &desc);
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {

@@ -281,6 +281,34 @@ impl GraphicsState {
 
     /// Everything the state holds, as text: part of a pipeline's name in
     /// its blob on disk and of the key a title pipeline has across runs.
+    /// The state for `crate::bench`'s repeats of a draw: the same, writing no
+    /// depth and no stencil, and a depth test that also passes at the depth the
+    /// draw left, so that each repeat shades the pixels the draw left visible.
+    fn bench(&self) -> GraphicsState {
+        let mut depth = self.depth;
+        depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        depth.StencilWriteMask = 0;
+        depth.DepthFunc = match depth.DepthFunc {
+            D3D12_COMPARISON_FUNC_LESS => D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            D3D12_COMPARISON_FUNC_GREATER => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+            f => f,
+        };
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth,
+            depth_bounds: self.depth_bounds,
+            inputs: Vec::new(),
+            names: Vec::new(),
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+
     pub(crate) fn describe(&self) -> String {
         let inputs: Vec<String> = self
             .inputs
@@ -583,6 +611,10 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// A mesh pipeline whose pixel program `crate::bench` measures: the pipeline with its own
+    /// pixel program, then with each variant, in the measure's depth state
+    /// ([`GraphicsState::bench`]). Empty for every other.
+    pub(crate) bench: Vec<ID3D12PipelineState>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -897,6 +929,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                bench: Vec::new(),
             });
         }
         let Some(g) = g else {
@@ -927,7 +960,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, Some(&name)) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
@@ -939,6 +972,14 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // The measure's pipelines (`crate::bench`), for the title's pipeline
+            // only (not its quad mask variant).
+            let bench = match stages.get(1) {
+                Some(&(ps, _, false)) if !quad && crate::bench::wanted(&ps.hash) => {
+                    bench_pipelines(&host.device, &root, code(0), code(1), &ps.hash, g, sample_mask, depth_bounds)
+                }
+                _ => Vec::new(),
+            };
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -954,6 +995,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                bench,
             });
         }
 
@@ -1080,6 +1122,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            bench: Vec::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1189,6 +1232,81 @@ fn stream_pipeline<S>(
     )
 }
 
+/// A stream pipeline made by the device, past the blob cache (`crate::bench`'s
+/// pipelines, which no run looks for again).
+fn stream_uncached<S>(device: &ID3D12Device, stream: &mut S) -> windows::core::Result<ID3D12PipelineState> {
+    use windows::core::Interface;
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<S>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
+    };
+    let device = device.cast::<ID3D12Device2>()?;
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    unsafe { device.CreatePipelineState(&desc) }
+}
+
+/// `crate::bench`'s pipelines for a mesh pipeline whose pixel program is
+/// `hash`: with `own` (the pipeline's pixel code), then with each variant, all
+/// in [`GraphicsState::bench`]'s state. None if one cannot be made.
+#[allow(clippy::too_many_arguments)]
+fn bench_pipelines(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    ms: D3D12_SHADER_BYTECODE,
+    own: D3D12_SHADER_BYTECODE,
+    hash: &str,
+    g: &GraphicsState,
+    sample_mask: u32,
+    depth_bounds: bool,
+) -> Vec<ID3D12PipelineState> {
+    crate::bench::note_state(hash, || {
+        use std::fmt::Write as _;
+        let (t, b) = (&g.targets, &g.blend);
+        let mut text = format!("targets {}", t.NumRenderTargets);
+        for f in &t.RTFormats[..t.NumRenderTargets as usize] {
+            let _ = write!(text, " {}", f.0);
+        }
+        let _ = write!(text, "\nsamples {} {}", g.samples.Count, g.samples.Quality);
+        let _ = write!(text, "\nblend {} {}", b.AlphaToCoverageEnable.0, b.IndependentBlendEnable.0);
+        for r in &b.RenderTarget {
+            let _ = write!(
+                text,
+                " {} {} {} {} {} {} {} {} {} {}",
+                r.BlendEnable.0,
+                r.LogicOpEnable.0,
+                r.SrcBlend.0,
+                r.DestBlend.0,
+                r.BlendOp.0,
+                r.SrcBlendAlpha.0,
+                r.DestBlendAlpha.0,
+                r.BlendOpAlpha.0,
+                r.LogicOp.0,
+                r.RenderTargetWriteMask
+            );
+        }
+        text
+    });
+    let g = g.bench();
+    let variants = crate::bench::variant_code(hash);
+    let mut out = Vec::with_capacity(variants.len() + 1);
+    let mut codes = vec![own];
+    for v in &variants {
+        let Some(code) = v else { return Vec::new() };
+        codes.push(D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() });
+    }
+    for (n, ps) in codes.into_iter().enumerate() {
+        match mesh_pipeline(device, root, ms, ps, &g, sample_mask, depth_bounds, None) {
+            Ok(pso) => out.push(pso),
+            Err(e) => {
+                tracing::warn!(hash, variant = n, error = %e, "bench: a pipeline was refused, the program is not measured");
+                return Vec::new();
+            }
+        }
+    }
+    tracing::info!(hash, pipelines = out.len(), "bench: pipelines made");
+    out
+}
+
 /// The host device's `ID3D12Device2`, asked of it once rather than at each
 /// stream pipeline (mesh pipelines and those with the depth bounds test).
 /// Shared between threads: D3D12 devices are free-threaded (as `make`'s
@@ -1285,7 +1403,7 @@ fn mesh_pipeline(
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
-    name: &str,
+    name: Option<&str>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1319,7 +1437,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        match name {
+            Some(name) => stream_pipeline(device, &mut stream, name, "mesh"),
+            None => stream_uncached(device, &mut stream),
+        }
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1338,7 +1459,10 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        match name {
+            Some(name) => stream_pipeline(device, &mut stream, name, "mesh"),
+            None => stream_uncached(device, &mut stream),
+        }
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }

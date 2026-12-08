@@ -159,6 +159,7 @@ pub(crate) fn frame() {
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }
+    crate::bench::frame();
 }
 
 thread_local! {

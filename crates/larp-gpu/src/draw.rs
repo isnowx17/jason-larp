@@ -4996,6 +4996,47 @@ impl State {
         out
     }
 
+    /// `crate::bench`'s repeats of the mesh draw just recorded, when its
+    /// pipeline (not the quad mask variant) is bound; the pipeline is bound
+    /// again after them.
+    fn bench_mesh(&self, list: &HostList, l6: &ID3D12GraphicsCommandList6, x: u32) {
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        if p.bench.is_empty() || self.host_pipeline != p.pso.as_raw() as usize {
+            return;
+        }
+        let Some(hash) = p.stages.get(1).map(|s| s.shader.hash.as_str()) else { return };
+        if crate::bench::capture_on() {
+            let heaps: Vec<&crate::descriptor::Heap> =
+                self.heaps.iter().filter(|&&h| h != 0).map(|&h| crate::descriptor::heap(h as This)).collect();
+            let view = heaps.iter().find(|h| !h.samplers()).and_then(|h| h.host());
+            let sampler = heaps.iter().find(|h| h.samplers()).and_then(|h| h.host());
+            let drew = crate::bench::capture(list, hash, &p.bench, view, sampler, |pso| {
+                // SAFETY: an open list with everything set; a pipeline of the same root signature.
+                unsafe {
+                    l6.SetPipelineState(pso);
+                    l6.DispatchMesh(x, 1, 1);
+                }
+            });
+            if drew {
+                // SAFETY: as above.
+                unsafe { l6.SetPipelineState(&p.pso) };
+            }
+            return;
+        }
+        if !crate::bench::take(hash) {
+            return;
+        }
+        crate::bench::run(list, hash, &p.bench, |pso| {
+            // SAFETY: an open list with everything set; a pipeline of the same root signature.
+            unsafe {
+                l6.SetPipelineState(pso);
+                l6.DispatchMesh(x, 1, 1);
+            }
+        });
+        // SAFETY: as above.
+        unsafe { l6.SetPipelineState(&p.pso) };
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -5028,6 +5069,10 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    // The measure's repeats of the draw (`crate::bench`).
+                    if crate::bench::on() {
+                        self.bench_mesh(list, &l6, x);
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
