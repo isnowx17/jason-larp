@@ -40,6 +40,18 @@
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
 //!   whose cores are all alike to the process binds nothing.
+//!
+//!   Where the host has as many processors of that same class beside its
+//!   better cores as among them (a processor of two dies of eight cores,
+//!   one of them with the larger cache), the better cores are kept for the
+//!   threads that record command lists, the title's and the layer's frame
+//!   threads; the title's other threads (its job threads, which work
+//!   through the first half of a frame while the recording threads record)
+//!   are bound to those other processors ([`apart_of`]). A thread of the
+//!   title's is one that records from the first list it resets
+//!   (`larp_gpu::on_recording_thread`).
+//! - `together`: `fast` without that: all of the title's threads on the
+//!   better cores, as `fast` was before.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -209,8 +221,9 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
 /// the fastest class, those under the largest third-level cache where cache
 /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
 /// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
+/// does not describe its cores or has several processor groups. With them,
+/// all the processors of that fastest class.
+fn better() -> Option<(u64, u64)> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
     const ENTRY: usize = 56;
@@ -226,13 +239,14 @@ fn better() -> Option<u64> {
         .filter(|cache| cache.1 & fast != 0)
         .collect();
     let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    Some((if under & fast != 0 { under & fast } else { fast }, fast))
 }
 
 /// What `LARP_CORES` asks for (the module's text).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
+    Together,
     Title,
     Free,
 }
@@ -249,37 +263,60 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
+/// `LARP_CORES` (`fast`, `together`, `title` or `free`), as
+/// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "together", "title", "free"]) {
+        Some("together") => Mode::Together,
         Some("title") => Mode::Title,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and, in [`Mode::Fast`] and [`Mode::Together`], which
+/// processors threads are bound to, and has the layer's frame threads bound
+/// as they start (and the title's recording threads as each resets its first
+/// list, where its other threads are kept apart). Called once, before any
+/// title code runs.
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if apart().is_some() {
+            larp_gpu::on_recording_thread(recording_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
 }
 
-/// The processors the title's threads and the layer's frame threads are
-/// bound to (the module's text): in [`Mode::Fast`] the host's better cores
-/// within the process's processors, where they are fewer than those;
-/// otherwise none, and nothing is bound.
+/// The processors the layer's frame threads and the title's recording
+/// threads are bound to (the module's text): in [`Mode::Fast`] and
+/// [`Mode::Together`] the host's better cores within the process's
+/// processors, where they are fewer than those; otherwise none, and nothing
+/// is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    places().map(|places| places.0)
 }
 
-fn chosen() -> Option<usize> {
+/// The processors the title's threads that record no lists are bound to,
+/// where they are kept apart from the better cores ([`apart_of`]; in
+/// [`Mode::Fast`] only).
+fn apart() -> Option<usize> {
+    places()?.1
+}
+
+/// [`bound_to`]'s and [`apart`]'s masks, worked out when first asked.
+fn places() -> Option<(usize, Option<usize>)> {
+    static PLACES: OnceLock<Option<(usize, Option<usize>)>> = OnceLock::new();
+    *PLACES.get_or_init(|| match mode() {
+        Mode::Fast => chosen(true),
+        Mode::Together => chosen(false),
+        Mode::Title | Mode::Free => None,
+    })
+}
+
+fn chosen(split: bool) -> Option<(usize, Option<usize>)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -287,7 +324,7 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some((better, fast)) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
@@ -300,14 +337,42 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    let apart = if split { apart_of(wanted, fast & allowed as u64) } else { None };
+    match apart {
+        None => tracing::info!(
+            bound = listed(wanted),
+            free = listed(allowed as u64),
+            "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+             as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+             libraries' threads) runs on all of the process's processors"
+        ),
+        Some(others) => tracing::info!(
+            recording = listed(wanted),
+            others = listed(others),
+            free = listed(allowed as u64),
+            "thread placement: the title's threads that record lists and the layer's frame threads are bound to the \
+             host's better cores, the title's other threads to its other cores of the same class \
+             (LARP_CORES=together: all on the better cores); every other thread runs on all of the process's processors"
+        ),
+    }
+    Some((wanted as usize, apart.map(|others| others as usize)))
+}
+
+/// Where the title's threads that record no lists are bound, with `better`
+/// the better cores' processors and `fast` all the processors of their class
+/// (both within the process's): the class's other processors, where they
+/// are as many as the better ones or more (two dies of one core count, one
+/// with the larger cache), so that the threads that record lists have the
+/// better cores to themselves. `None`: those threads stay on the better
+/// cores (no other cores of the class, as on a processor whose other cores
+/// are of a slower class, or too few of them to take the title's threads).
+///
+/// The title's job threads work through the first half of a frame while
+/// its recording threads record; all on the better cores they shared them,
+/// two hardware threads to a core.
+fn apart_of(better: u64, fast: u64) -> Option<u64> {
+    let others = fast & !better;
+    (better != 0 && others.count_ones() >= better.count_ones()).then_some(others)
 }
 
 /// Whose a bound thread is.
@@ -321,9 +386,15 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Binds `thread` where its side's threads run, if threads are bound: the
+/// layer's to [`bound_to`]'s processors; the title's to [`apart`]'s where
+/// there are such (one that records lists comes back, [`recording_thread`]).
 fn bind(thread: *mut c_void, side: Side) {
     let Some(mask) = bound_to() else { return };
+    let mask = match side {
+        Side::Title => apart().unwrap_or(mask),
+        Side::Layer => mask,
+    };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
         if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
@@ -350,6 +421,13 @@ pub fn title_thread() {
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
+    bind(current_thread(), Side::Layer);
+}
+
+/// A thread of the title's records its first list
+/// (`larp_gpu::on_recording_thread`): it runs on the better cores from here
+/// ([`apart`]).
+fn recording_thread() {
     bind(current_thread(), Side::Layer);
 }
 
@@ -548,7 +626,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, apart_of, largest_cache_mask, parse_mode};
     use std::ffi::OsStr;
 
     #[test]
@@ -556,6 +634,7 @@ mod tests {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("together"), Mode::Together);
         assert_eq!(mode("title"), Mode::Title);
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
@@ -568,6 +647,33 @@ mod tests {
         for value in ["", " ", "fre", "freely", "1"] {
             assert_eq!(mode(value), Mode::Fast, "{value:?}");
         }
+    }
+
+    #[test]
+    fn two_dies_of_one_class_keep_the_better_one_for_recording() {
+        // Sixteen cores of one class, two hardware threads each: the die
+        // with the larger cache is the better one, the other takes the
+        // title's other threads.
+        let (better, other) = (0xffff, 0xffff_0000);
+        assert_eq!(apart_of(better, better | other), Some(other));
+        // Twelve cores, six a die.
+        assert_eq!(apart_of(0xfff, 0xff_ffff), Some(0xff_f000));
+    }
+
+    #[test]
+    fn cores_of_a_slower_class_take_none_of_the_titles_threads() {
+        // Eight fast cores of two hardware threads and sixteen slower ones:
+        // the fast class has no processors beside the better ones.
+        let fast = 0xffff;
+        assert_eq!(apart_of(fast, fast), None);
+    }
+
+    #[test]
+    fn fewer_other_processors_than_better_ones_take_none() {
+        // The process was started with half of the other die only.
+        assert_eq!(apart_of(0xffff, 0xffff | 0x00ff_0000), None);
+        // No better processors: nothing to keep apart from.
+        assert_eq!(apart_of(0, 0xffff), None);
     }
 
     #[test]

@@ -972,6 +972,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     recording_priority();
+    crate::host::recording_thread();
     let _zone = larp_tracy::zone!("list: reset");
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
